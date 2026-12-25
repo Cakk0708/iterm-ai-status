@@ -88,7 +88,7 @@ class AggregatorAndBadgeUnitTests(unittest.TestCase):
         win = aggregate_window("$1", "@1", "agy", [r_work, r_bg, r_done_unread])
         self.assertEqual(win.working, 2)
         self.assertEqual(win.unread_done, 1)
-        self.assertEqual(render_window_badge(win), "✅🟠2")
+        self.assertEqual(render_window_badge(win), "✓…2")
         self.assertEqual(render_window_badge(win, ascii_only=True), "v*2")
 
         # Idle + read-done produce empty badge so status bar stays quiet
@@ -249,6 +249,7 @@ class Phase2LifecycleIntegrationTests(unittest.TestCase):
             client_cache=self.cache,
             logger=self.logger,
             allow_unknown_termtype=True,
+            summarizer_config_path=Path(self.tmpdir.name) / "no-summarizer.json",
         )
 
     def test_t06_t19_session_switch_delta_sync_and_no_churn(self) -> None:
@@ -312,7 +313,7 @@ class Phase2LifecycleIntegrationTests(unittest.TestCase):
             p_a1.pane_id,
             StatusEvent("antigravity", "agy", STATE_DONE, "Stop", reason="NO_TOOL_CALL", fully_idle=True),
         )
-        self.assertEqual(self.tmux.get_window_option(p_a1.window_id, WINDOW_BADGE_OPTION), "✅")
+        self.assertEqual(self.tmux.get_window_option(p_a1.window_id, WINDOW_BADGE_OPTION), "✓")
         client.drain(0.25)
 
         rec, rep = svc.ack_pane(p_a1.pane_id)
@@ -387,6 +388,16 @@ class Phase2LifecycleIntegrationTests(unittest.TestCase):
         self.assertFalse(enable_window_indicators(self.tmux))
         self.assertIn(INDICATOR_FORMAT_SNIPPET, self.tmux.get_global_option("window-status-format"))
         self.assertEqual(self.tmux.get_global_option("status-right"), continuum_right)
+
+        # Verify exact rendered status layout: `<index>:<name> ✓ *` (badge before flag, spaced)
+        p_a0 = self.panes["sessA:wA0"]
+        self.tmux.rename_window(p_a0.window_id, "提交本次改造")
+        self.tmux.set_window_option(p_a0.window_id, WINDOW_BADGE_OPTION, "✓")
+        rendered = self.tmux.run(
+            "display-message", "-p", "-t", p_a0.pane_id,
+            self.tmux.get_global_option("window-status-current-format"),
+        ).stdout.rstrip("\r\n")
+        self.assertEqual(rendered, "0:提交本次改造 ✓ *")
 
         # Install managed [98] hooks and verify live client-session-changed hook triggers sync
         install_hooks(self.tmux, extra_args=["--allow-unknown-termtype"])

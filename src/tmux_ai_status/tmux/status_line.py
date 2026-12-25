@@ -22,8 +22,15 @@ from tmux_ai_status.tmux.client import TmuxClient
 WINDOW_BADGE_OPTION = "@ai_window_status"
 AUTO_NAME_OPTION = "@ai_auto_window_name"
 PREV_BELL_STYLE_OPTION = "@ai_prev_bell_style"
+PREV_FORMAT_OPTIONS = {
+    "window-status-format": "@ai_prev_window_status_format",
+    "window-status-current-format": "@ai_prev_window_status_current_format",
+}
+LEGACY_INDICATOR_SNIPPET = "#{?@ai_window_status, #{@ai_window_status},}"
 INDICATOR_FORMAT_SNIPPET = "#{?@ai_window_status, #{@ai_window_status},}"
 DEFAULT_WINDOW_FORMAT = "#I:#W#{?window_flags,#{window_flags}, }"
+DEFAULT_FLAGS_TOKEN = "#{?window_flags,#{window_flags}, }"
+MANAGED_FLAGS_TOKEN = "#{?@ai_window_status, #{@ai_window_status},}#{?window_flags,#{?@ai_window_status, ,}#{window_flags}, }"
 
 GENERIC_WINDOW_NAMES = frozenset({
     "",
@@ -139,26 +146,53 @@ def condense_task_label(raw: Optional[str], *, max_width: int = 18) -> Optional[
     return _truncate_display_width(text, max_width=max_width)
 
 
+def _apply_indicator_to_format(fmt: str) -> str:
+    """Insert ``@ai_window_status`` cleanly before window flags (e.g. ``4:标题 ✓ *``)."""
+    # Strip any older suffix form first so upgrades are clean and idempotent.
+    cleaned = fmt.replace(MANAGED_FLAGS_TOKEN, DEFAULT_FLAGS_TOKEN)
+    cleaned = cleaned.replace(LEGACY_INDICATOR_SNIPPET, "")
+    if DEFAULT_FLAGS_TOKEN in cleaned:
+        return cleaned.replace(DEFAULT_FLAGS_TOKEN, MANAGED_FLAGS_TOKEN, 1)
+    if "#{window_flags}" in cleaned:
+        return cleaned.replace(
+            "#{window_flags}",
+            "#{?@ai_window_status, #{@ai_window_status} ,}#{window_flags}",
+            1,
+        )
+    return cleaned + INDICATOR_FORMAT_SNIPPET
+
+
+def _strip_indicator_from_format(fmt: str) -> str:
+    cleaned = fmt.replace(MANAGED_FLAGS_TOKEN, DEFAULT_FLAGS_TOKEN)
+    cleaned = cleaned.replace("#{?@ai_window_status, #{@ai_window_status} ,}#{window_flags}", "#{window_flags}")
+    cleaned = cleaned.replace(LEGACY_INDICATOR_SNIPPET, "")
+    return cleaned
+
+
 def is_indicators_enabled(tmux: TmuxClient) -> bool:
     fmt = tmux.get_global_option("window-status-format") or ""
     cur = tmux.get_global_option("window-status-current-format") or ""
-    return INDICATOR_FORMAT_SNIPPET in fmt and INDICATOR_FORMAT_SNIPPET in cur
+    return "@ai_window_status" in fmt and "@ai_window_status" in cur
 
 
 def enable_window_indicators(tmux: TmuxClient) -> bool:
-    """Append the managed badge snippet to window-status formats idempotently.
+    """Insert the managed badge snippet before window flags idempotently.
 
-    Also neutralizes tmux's default ``window-status-bell-style reverse`` (unless
-    ``@ai-status-bell-style`` is set to ``keep``) so completed background windows
-    do not invert their status-bar background color. Never modifies ``status-right``.
+    Produces clean layouts like ``4:提交本次改造 ✓ *`` while preserving idle
+    windows identically to native tmux. Also neutralizes tmux's default
+    ``window-status-bell-style reverse`` (unless ``@ai-status-bell-style`` is
+    ``keep``) and never modifies ``status-right``.
     """
     changed = False
-    for opt in ("window-status-format", "window-status-current-format"):
+    for opt, prev_opt in PREV_FORMAT_OPTIONS.items():
         current = tmux.get_global_option(opt)
         if current is None:
             current = DEFAULT_WINDOW_FORMAT
-        if INDICATOR_FORMAT_SNIPPET not in current:
-            tmux.set_global_option(opt, current + INDICATOR_FORMAT_SNIPPET)
+        desired = _apply_indicator_to_format(current)
+        if desired != current:
+            if not tmux.get_global_option(prev_opt):
+                tmux.set_global_option(prev_opt, _strip_indicator_from_format(current))
+            tmux.set_global_option(opt, desired)
             changed = True
 
     bell_pref = (tmux.get_global_option("@ai-status-bell-style") or "default").strip().lower()
@@ -175,10 +209,15 @@ def enable_window_indicators(tmux: TmuxClient) -> bool:
 def disable_window_indicators(tmux: TmuxClient) -> bool:
     """Remove only the managed badge snippet, restore bell style, and clear badges."""
     changed = False
-    for opt in ("window-status-format", "window-status-current-format"):
+    for opt, prev_opt in PREV_FORMAT_OPTIONS.items():
+        prev_val = tmux.get_global_option(prev_opt)
         current = tmux.get_global_option(opt)
-        if current and INDICATOR_FORMAT_SNIPPET in current:
-            tmux.set_global_option(opt, current.replace(INDICATOR_FORMAT_SNIPPET, ""))
+        if prev_val:
+            tmux.set_global_option(opt, prev_val)
+            tmux.run("set-option", "-gu", prev_opt, check=False)
+            changed = True
+        elif current and "@ai_window_status" in current:
+            tmux.set_global_option(opt, _strip_indicator_from_format(current))
             changed = True
 
     prev_bell = tmux.get_global_option(PREV_BELL_STYLE_OPTION)

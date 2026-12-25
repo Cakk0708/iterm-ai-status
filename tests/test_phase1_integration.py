@@ -133,7 +133,13 @@ class Phase1IntegrationTests(unittest.TestCase):
             tty_writer=tty_writer or (lambda t, p: __import__("tmux_ai_status.terminals.iterm2", fromlist=["write_tty"]).write_tty(t, p)),
             allow_unknown_termtype=True,  # synthetic PTY client has no XTVERSION response
         )
-        return StatusService(self.tmux, store=self.store, router=router, logger=self.logger)
+        return StatusService(
+            self.tmux,
+            store=self.store,
+            router=router,
+            logger=self.logger,
+            summarizer_config_path=Path(self.tmpdir.name) / "no-summarizer.json",
+        )
 
     def test_t02_t03_t05_hidden_window_parallel_panes_and_session_isolation(self) -> None:
         client_a = self._attach("projA")

@@ -202,8 +202,10 @@ def aggregate_sessions(records: Iterable[PaneRecord]) -> List[SessionSummary]:
 
 
 def render_window_badge(summary: Optional[WindowSummary], *, ascii_only: bool = False) -> str:
-    """Render a compact, non-intrusive status badge for a tmux window.
+    """Render a compact, theme-safe text status badge for a tmux window.
 
+    Uses single-width non-emoji symbols by default so they align cleanly with
+    any tmux color scheme and never clash with the status bar background.
     Returns an empty string when no panes require attention (idle / acknowledged).
     """
     if summary is None or summary.total_panes == 0:
@@ -211,7 +213,7 @@ def render_window_badge(summary: Optional[WindowSummary], *, ascii_only: bool = 
     icons = (
         {"waiting": "?", "error": "!", "unread_done": "v", "working": "*"}
         if ascii_only
-        else {"waiting": "🔵", "error": "🔴", "unread_done": "✅", "working": "🟠"}
+        else {"waiting": "?", "error": "✗", "unread_done": "✓", "working": "…"}
     )
     parts: List[str] = []
     for key in ("waiting", "error", "unread_done", "working"):
