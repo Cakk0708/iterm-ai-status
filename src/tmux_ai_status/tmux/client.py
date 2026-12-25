@@ -242,6 +242,21 @@ class TmuxClient:
             raise TmuxError(f"invalid window_id: {window_id!r}")
         self.run("set-option", "-wu", "-t", window_id, option, check=False)
 
+    def get_global_window_option(self, option: str) -> Optional[str]:
+        res = self.run("show-options", "-gwv", option, check=False)
+        if res.returncode != 0:
+            return None
+        val = res.stdout.strip()
+        return val if val else None
+
+    def set_global_window_option(self, option: str, value: str) -> None:
+        self.run("set-option", "-gw", option, value)
+
+    def rename_window(self, window_id: str, name: str) -> None:
+        if not WINDOW_ID_RE.fullmatch(window_id):
+            raise TmuxError(f"invalid window_id: {window_id!r}")
+        self.run("rename-window", "-t", window_id, name)
+
     def list_all_clients(self) -> List[ClientInfo]:
         fmt = "\t".join([
             "#{client_tty}",

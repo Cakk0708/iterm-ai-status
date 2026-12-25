@@ -36,12 +36,14 @@ from tmux_ai_status.models import (
     STATE_WORKING,
     StatusEvent,
 )
+from tmux_ai_status.providers.antigravity import AntigravityProvider
 from tmux_ai_status.terminals.osc7501 import task_id_for_pane
 from tmux_ai_status.tmux.client import TmuxClient
 from tmux_ai_status.tmux.hooks import install_hooks, list_installed_hooks, uninstall_hooks
 from tmux_ai_status.tmux.status_line import (
     INDICATOR_FORMAT_SNIPPET,
     WINDOW_BADGE_OPTION,
+    condense_task_label,
     disable_window_indicators,
     enable_window_indicators,
     is_indicators_enabled,
@@ -98,6 +100,25 @@ class AggregatorAndBadgeUnitTests(unittest.TestCase):
         self.assertEqual(desired_osc_state(_rec("%1", STATE_DONE, unread=False)), "idle")
         self.assertEqual(desired_osc_state(_rec("%1", STATE_ERROR, unread=False)), "idle")
         self.assertIsNone(desired_osc_state(_rec("%1", STATE_UNKNOWN)))
+
+    def test_condense_task_label_chinese_english_paths_and_sanitization(self) -> None:
+        self.assertEqual(
+            condense_task_label("请你帮我排查 handleGenertor 报错\n附带大段日志"),
+            "排查 handleGenert…",
+        )
+        self.assertEqual(
+            condense_task_label("修改 /tmp/project/src/app.py 逻辑"),
+            "修改 app.py 逻辑",
+        )
+        self.assertEqual(
+            condense_task_label("Please fix #{session_id} `bell` highlight!"),
+            "fix session_id be…",
+        )
+        self.assertEqual(
+            condense_task_label("组织与店铺多对一改造分析"),
+            "组织与店铺多对一…",
+        )
+        self.assertIsNone(condense_task_label("   \n\t  "))
 
     def test_session_aggregation(self) -> None:
         summaries = aggregate_sessions([
@@ -385,14 +406,84 @@ class Phase2LifecycleIntegrationTests(unittest.TestCase):
         self.assertIn(b"\x1b]7501;id=" + tid_b0 + b":state=done", out_hook)
 
         # Disable indicators & uninstall managed hooks -> exact restoration
+        self.assertEqual(self.tmux.get_global_window_option("window-status-bell-style"), "default")
         self.assertTrue(disable_window_indicators(self.tmux))
         self.assertFalse(is_indicators_enabled(self.tmux))
         self.assertEqual(self.tmux.get_global_option("window-status-format"), orig_fmt)
         self.assertEqual(self.tmux.get_global_option("status-right"), continuum_right)
+        self.assertEqual(self.tmux.get_global_window_option("window-status-bell-style"), "reverse")
 
         uninstall_hooks(self.tmux)
         self.assertEqual(list_installed_hooks(self.tmux), [])
         self.assertTrue(any("client-attached[0]" in h for h in self.tmux.list_global_hooks()))
+
+    def test_auto_rename_generic_window_and_preserve_manual_names(self) -> None:
+        # Match user's ~/.tmux.conf settings where automatic-rename & allow-rename are off
+        self._raw_tmux("set-option", "-gw", "automatic-rename", "off")
+        self._raw_tmux("set-option", "-gw", "allow-rename", "off")
+
+        p_zsh = self._raw_tmux(
+            "new-window", "-d", "-P", "-t", "sessA", "-n", "zsh", "-F", "#{pane_id}", "sleep 60"
+        ).stdout.strip()
+        p_manual = self._raw_tmux(
+            "new-window", "-d", "-P", "-t", "sessA", "-n", "backend-api", "-F", "#{pane_id}", "sleep 60"
+        ).stdout.strip()
+
+        svc = self._service()
+        titles = {"c1": None}
+        provider = AntigravityProvider(
+            check_legacy_fn=lambda: False,
+            fetch_title_fn=lambda cid: titles.get(cid),
+        )
+
+        # Turn 1 PreInvocation before AI title exists -> condenses lastUserInput
+        svc.handle_hook_payload(
+            "antigravity",
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "c1",
+                "lastUserInput": "帮我重构多任务状态管理，不要覆盖其他窗口",
+            },
+            p_zsh,
+            provider=provider,
+        )
+        ctx1 = self.tmux.get_pane_context(p_zsh)
+        self.assertEqual(ctx1.window_name, "重构多任务状态管理")
+
+        # Turn 2 / Stop once AGY generates concise AI title -> upgrades plugin-managed name
+        titles["c1"] = "多任务状态管理重构"
+        svc.handle_hook_payload(
+            "antigravity",
+            {
+                "hookEventName": "Stop",
+                "conversationId": "c1",
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": True,
+            },
+            p_zsh,
+            provider=provider,
+        )
+        ctx2 = self.tmux.get_pane_context(p_zsh)
+        self.assertEqual(ctx2.window_name, "多任务状态管理重构")
+
+        # Manually named window MUST NOT be overwritten
+        svc.handle_hook_payload(
+            "antigravity",
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "c2",
+                "lastUserInput": "帮我排查接口报错",
+            },
+            p_manual,
+            provider=provider,
+        )
+        ctx_manual = self.tmux.get_pane_context(p_manual)
+        self.assertEqual(ctx_manual.window_name, "backend-api")
+
+        # Privacy check: raw prompt text must NOT appear in diagnostic log
+        log_text = self.log_path.read_text(encoding="utf-8") if self.log_path.exists() else ""
+        self.assertNotIn("不要覆盖其他窗口", log_text)
+        self.assertNotIn("排查接口报错", log_text)
 
 
 if __name__ == "__main__":

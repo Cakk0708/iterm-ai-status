@@ -14,6 +14,7 @@ from tmux_ai_status.core.state_store import TmuxPaneStateStore
 from tmux_ai_status.models import (
     ACTIVE_RUN_STATES,
     DeliveryReport,
+    PaneContext,
     PaneRecord,
     STATE_UNKNOWN,
     StatusEvent,
@@ -21,7 +22,7 @@ from tmux_ai_status.models import (
 from tmux_ai_status.providers import antigravity as _antigravity  # noqa: F401 - register built-in
 from tmux_ai_status.providers.base import ProviderAdapter, get_provider
 from tmux_ai_status.tmux.client import TmuxClient, TmuxError
-from tmux_ai_status.tmux.status_line import refresh_window_badges
+from tmux_ai_status.tmux.status_line import maybe_rename_window, refresh_window_badges
 
 DEFAULT_CONFIG_DIR = Path.home() / ".gemini" / "config"
 DEFAULT_LOG_PATH = DEFAULT_CONFIG_DIR / "agy-iterm-status-plugin.log"
@@ -125,6 +126,31 @@ class StatusService:
     ) -> Tuple[Optional[PaneRecord], DeliveryReport]:
         """Persist ``event`` on ``pane_id`` first, then route to outer clients."""
         ctx = self.tmux.get_pane_context(pane_id)
+
+        # Best-effort concise window rename when a task begins or updates its title,
+        # without ever clobbering manually named windows or logging raw prompt text.
+        if event.task_label:
+            try:
+                new_name = maybe_rename_window(
+                    self.tmux,
+                    ctx.window_id,
+                    ctx.window_name,
+                    event.task_label,
+                )
+                if new_name:
+                    ctx = PaneContext(
+                        socket_path=ctx.socket_path,
+                        server_instance=ctx.server_instance,
+                        session_id=ctx.session_id,
+                        session_name=ctx.session_name,
+                        window_id=ctx.window_id,
+                        window_name=new_name,
+                        window_active=ctx.window_active,
+                        pane_id=ctx.pane_id,
+                        pane_tty=ctx.pane_tty,
+                    )
+            except (TmuxError, OSError):
+                pass
 
         record: Optional[PaneRecord] = None
         changed = True
