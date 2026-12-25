@@ -220,4 +220,4 @@ def render_window_badge(summary: Optional[WindowSummary], *, ascii_only: bool = 
         count = getattr(summary, key)
         if count > 0:
             parts.append(icons[key] if count == 1 else f"{icons[key]}{count}")
-    return "".join(parts)
+    return f"[{''.join(parts)}]" if parts else ""
