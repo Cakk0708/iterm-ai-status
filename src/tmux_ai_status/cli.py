@@ -499,12 +499,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_uninst.set_defaults(func=_cmd_uninstall)
 
     p_sum = sub.add_parser("summarizer", help="Manage optional DeepSeek/OpenAI window title summarizer.")
-    p_sum.add_argument("action", choices=("init", "status", "test"))
-    p_sum.add_argument("text", nargs="*", help="Sample prompt text for `test`.")
-    p_sum.add_argument("--config", help="Override summarizer config path.")
-    p_sum.add_argument("--project", help="Project name for `test`.")
-    p_sum.add_argument("--force", action="store_true", help="Overwrite existing config on `init`.")
-    p_sum.set_defaults(func=_cmd_summarizer)
+    sum_sub = p_sum.add_subparsers(dest="action", required=True)
+
+    p_sum_init = sum_sub.add_parser("init", help="Create 0600 summarizer config template.")
+    p_sum_init.add_argument("--config", help="Override summarizer config path.")
+    p_sum_init.add_argument("--force", action="store_true", help="Overwrite existing config.")
+    p_sum_init.set_defaults(func=_cmd_summarizer)
+
+    p_sum_status = sum_sub.add_parser("status", help="Inspect summarizer configuration and readiness.")
+    p_sum_status.add_argument("--config", help="Override summarizer config path.")
+    p_sum_status.set_defaults(func=_cmd_summarizer)
+
+    p_sum_test = sum_sub.add_parser("test", help="Test live LLM summarization with sample prompt text.")
+    p_sum_test.add_argument("--config", help="Override summarizer config path.")
+    p_sum_test.add_argument("--project", help="Project name context for test.")
+    p_sum_test.add_argument("text", nargs="*", help="Sample prompt text.")
+    p_sum_test.set_defaults(func=_cmd_summarizer)
 
     p_ev = sub.add_parser("_tmux-event", help=argparse.SUPPRESS)
     p_ev.add_argument("--event", required=True)
