@@ -1,0 +1,13 @@
+{
+  "tmux-ai-status-antigravity": {
+    "SessionStart": [
+      {"type": "command", "command": "python3 ./scripts/entrypoint.py --hook", "timeout": 5}
+    ],
+    "PreInvocation": [
+      {"type": "command", "command": "python3 ./scripts/entrypoint.py --hook", "timeout": 5}
+    ],
+    "Stop": [
+      {"type": "command", "command": "python3 ./scripts/entrypoint.py --hook", "timeout": 5}
+    ]
+  }
+}

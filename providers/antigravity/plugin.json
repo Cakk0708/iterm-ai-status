@@ -1,0 +1,7 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "tmux-ai-status-antigravity",
+  "displayName": "tmux AI Status (Antigravity Provider)",
+  "version": "0.1.0",
+  "description": "Report Antigravity CLI lifecycle states into tmux-ai-status for multi-pane and hidden-window iTerm2 OSC 7501 notifications."
+}

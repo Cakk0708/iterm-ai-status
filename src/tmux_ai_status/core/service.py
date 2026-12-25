@@ -1,0 +1,375 @@
+"""High-level orchestration service combining providers, state store, router, sync, and logging."""
+from __future__ import annotations
+
+import datetime
+import os
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+from tmux_ai_status.core.aggregator import SessionSummary, aggregate_sessions
+from tmux_ai_status.core.client_sync import ClientDeliveryCache, ClientSynchronizer, SyncReport
+from tmux_ai_status.core.router import StatusRouter, VALID_ROUTES
+from tmux_ai_status.core.state_machine import apply_event
+from tmux_ai_status.core.state_store import TmuxPaneStateStore
+from tmux_ai_status.models import (
+    ACTIVE_RUN_STATES,
+    DeliveryReport,
+    PaneRecord,
+    STATE_UNKNOWN,
+    StatusEvent,
+)
+from tmux_ai_status.providers import antigravity as _antigravity  # noqa: F401 - register built-in
+from tmux_ai_status.providers.base import ProviderAdapter, get_provider
+from tmux_ai_status.tmux.client import TmuxClient, TmuxError
+from tmux_ai_status.tmux.status_line import refresh_window_badges
+
+DEFAULT_CONFIG_DIR = Path.home() / ".gemini" / "config"
+DEFAULT_LOG_PATH = DEFAULT_CONFIG_DIR / "agy-iterm-status-plugin.log"
+MAX_LOG_BYTES = 128 * 1024
+
+
+class SafeLogger:
+    """Privacy-preserving diagnostic logger (metadata only; never prompts or transcripts)."""
+
+    def __init__(self, log_path: Optional[Path] = None):
+        env_log = os.environ.get("TMUX_AI_STATUS_LOG", "").strip()
+        if log_path is not None:
+            self.log_path = Path(log_path)
+        elif env_log:
+            self.log_path = Path(env_log)
+        else:
+            self.log_path = DEFAULT_LOG_PATH
+
+    def write(self, event: str, state: str, detail: str) -> None:
+        try:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            if self.log_path.exists() and self.log_path.stat().st_size > MAX_LOG_BYTES:
+                os.replace(self.log_path, self.log_path.with_suffix(".log.old"))
+            stamp = datetime.datetime.now().isoformat(timespec="seconds")
+            line = f"{stamp} {event} {state} {detail}\n"
+            fd = os.open(self.log_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as handle:
+                handle.write(line)
+        except OSError:
+            pass
+
+
+def resolve_route_mode(
+    tmux: Optional[TmuxClient] = None,
+    explicit: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> str:
+    if explicit and explicit in VALID_ROUTES:
+        return explicit
+    source = os.environ if env is None else env
+    env_mode = source.get("TMUX_AI_STATUS_ROUTE", "").strip()
+    if env_mode in VALID_ROUTES:
+        return env_mode
+    if tmux is not None:
+        opt = tmux.get_global_option("@ai-status-route")
+        if opt in VALID_ROUTES:
+            return opt
+    return "auto"
+
+
+class StatusService:
+    """Coordinates provider hook parsing, pane state persistence, routing, sync, and diagnostics."""
+
+    def __init__(
+        self,
+        tmux: TmuxClient,
+        *,
+        store: Optional[TmuxPaneStateStore] = None,
+        router: Optional[StatusRouter] = None,
+        client_cache: Optional[ClientDeliveryCache] = None,
+        logger: Optional[SafeLogger] = None,
+        route_mode: Optional[str] = None,
+        allow_unknown_termtype: bool = False,
+    ):
+        self.tmux = tmux
+        self.store = store or TmuxPaneStateStore(tmux)
+        self.client_cache = client_cache or ClientDeliveryCache(
+            tmux.socket_path, cache_dir=self.store.lock_dir
+        )
+        resolved_route = resolve_route_mode(tmux, explicit=route_mode)
+        if router is not None:
+            self.router = router
+            if self.router.client_cache is None:
+                self.router.client_cache = self.client_cache
+        else:
+            self.router = StatusRouter(
+                tmux,
+                route_mode=resolved_route,
+                allow_unknown_termtype=allow_unknown_termtype,
+                client_cache=self.client_cache,
+            )
+        self.synchronizer = ClientSynchronizer(
+            tmux,
+            self.client_cache,
+            tty_writer=self.router.tty_writer,
+            allow_unknown_termtype=self.router.allow_unknown_termtype,
+        )
+        self.logger = logger or SafeLogger()
+
+    def _refresh_badges_safe(self, window_ids: Optional[List[str]] = None) -> None:
+        try:
+            records = self.store.list_records()
+            refresh_window_badges(self.tmux, records, window_ids=window_ids)
+        except (TmuxError, OSError):
+            pass
+
+    def process_event(
+        self,
+        pane_id: str,
+        event: StatusEvent,
+    ) -> Tuple[Optional[PaneRecord], DeliveryReport]:
+        """Persist ``event`` on ``pane_id`` first, then route to outer clients."""
+        ctx = self.tmux.get_pane_context(pane_id)
+
+        record: Optional[PaneRecord] = None
+        changed = True
+        stored = True
+        store_error: Optional[str] = None
+        try:
+            record, changed = self.store.update_pane(
+                ctx, lambda current: apply_event(current, event, ctx)
+            )
+        except (TmuxError, OSError) as exc:
+            stored = False
+            store_error = type(exc).__name__
+            record, changed = apply_event(None, event, ctx)
+
+        report = self.router.route_record(
+            ctx,
+            record,
+            stored=stored,
+            changed=changed,
+            store_error=store_error,
+        )
+        if stored:
+            self._refresh_badges_safe([ctx.window_id])
+
+        detail_parts = [f"pane={ctx.pane_id}", report.summary()]
+        if event.reason:
+            detail_parts.append(f"reason={event.reason}")
+        if event.fully_idle is not None:
+            detail_parts.append(f"fullyIdle={event.fully_idle}")
+        self.logger.write(event.event_name, record.state, " ".join(detail_parts))
+        return record, report
+
+    def handle_hook_payload(
+        self,
+        provider_name: str,
+        payload: Mapping[str, Any],
+        pane_id: str,
+        *,
+        provider: Optional[ProviderAdapter] = None,
+    ) -> Tuple[Dict[str, Any], Optional[DeliveryReport]]:
+        adapter = provider or get_provider(provider_name)
+        response = adapter.hook_response(payload)
+
+        skip_reason = adapter.should_skip_delivery()
+        if skip_reason:
+            event_name = str(payload.get("hookEventName", "")) if isinstance(payload, Mapping) else "unknown"
+            self.logger.write(event_name or "unknown", "-", f"skipped ({skip_reason})")
+            return response, None
+
+        event = adapter.parse_hook(payload)
+        if event is None:
+            return response, None
+
+        _, report = self.process_event(pane_id, event)
+        return response, report
+
+    def clear_pane(self, pane_id: str) -> DeliveryReport:
+        ctx = self.tmux.get_pane_context(pane_id)
+        self.store.clear_pane(pane_id)
+        report = self.router.route_clear(ctx, stored=True)
+        self._refresh_badges_safe([ctx.window_id])
+        self.logger.write("clear", "cleared", f"pane={ctx.pane_id} {report.summary()}")
+        return report
+
+    def ack_pane(self, pane_id: str) -> Tuple[Optional[PaneRecord], Optional[DeliveryReport]]:
+        """Mark a pane's state as read/acknowledged without deleting its diagnostic record."""
+        ctx = self.tmux.get_pane_context(pane_id)
+        now = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+        acknowledged = False
+
+        def _ack_updater(current: Optional[PaneRecord]) -> Tuple[PaneRecord, bool]:
+            nonlocal acknowledged
+            if current is None:
+                raise LookupError("no_record")
+            if not current.unread:
+                return current, False
+            acknowledged = True
+            updated = PaneRecord(
+                schema_version=current.schema_version,
+                server_instance=current.server_instance,
+                session_id=ctx.session_id,
+                window_id=ctx.window_id,
+                pane_id=ctx.pane_id,
+                provider=current.provider,
+                app=current.app,
+                run_id=current.run_id,
+                state=current.state,
+                sequence=current.sequence + 1,
+                updated_at=now,
+                unread=False,
+                reason=current.reason,
+                session_name=ctx.session_name,
+                window_name=ctx.window_name,
+            )
+            return updated, True
+
+        try:
+            record, changed = self.store.update_pane(ctx, _ack_updater)
+        except LookupError:
+            return None, None
+
+        report = self.router.route_record(ctx, record, stored=True, changed=changed)
+        if acknowledged:
+            self._refresh_badges_safe([ctx.window_id])
+            self.logger.write("ack", record.state, f"pane={ctx.pane_id} {report.summary()}")
+        return record, report
+
+    def ack_scope(
+        self,
+        *,
+        pane: Optional[str] = None,
+        window: Optional[str] = None,
+        session: Optional[str] = None,
+    ) -> List[Tuple[str, DeliveryReport]]:
+        results: List[Tuple[str, DeliveryReport]] = []
+        if pane:
+            _, rep = self.ack_pane(pane)
+            if rep is not None:
+                results.append((pane, rep))
+            return results
+
+        records = self.list_status(session=session)
+        for rec in records:
+            if window and rec.window_id != window:
+                continue
+            if not rec.unread:
+                continue
+            _, rep = self.ack_pane(rec.pane_id)
+            if rep is not None:
+                results.append((rec.pane_id, rep))
+        return results
+
+    def sync(self, *, client_tty: Optional[str] = None, force: bool = False) -> SyncReport:
+        records = self.store.list_records()
+        records_by_pane = {r.pane_id: r for r in records}
+        report = self.synchronizer.sync_clients(records_by_pane, client_tty=client_tty, force=force)
+        self.logger.write("sync", "-", report.summary())
+        return report
+
+    def handle_pane_died(self, pane_id: str) -> Optional[DeliveryReport]:
+        """Handle a dead pane (remain-on-exit): mark active runs UNKNOWN and clear OSC."""
+        if not pane_id:
+            return None
+        try:
+            ctx = self.tmux.get_pane_context(pane_id)
+        except TmuxError:
+            # Pane already removed; fall back to GC.
+            self.gc_dead_panes(explicit_pane_id=pane_id)
+            return None
+
+        existing = self.store.get_pane(pane_id, expected_server=ctx.server_instance)
+        if existing is None or existing.state not in ACTIVE_RUN_STATES:
+            return None
+
+        ev = StatusEvent(
+            provider=existing.provider,
+            app=existing.app,
+            state=STATE_UNKNOWN,
+            event_name="PaneDied",
+            reason="PANE_DIED",
+            run_id=existing.run_id,
+        )
+        _, report = self.process_event(pane_id, ev)
+        return report
+
+    def gc_dead_panes(self, explicit_pane_id: Optional[str] = None) -> SyncReport:
+        report = self.synchronizer.gc_dead_panes(explicit_pane_id=explicit_pane_id)
+        self._refresh_badges_safe()
+        self.logger.write("gc", "-", report.summary())
+        return report
+
+    def handle_tmux_hook_event(
+        self,
+        event_name: str,
+        *,
+        client_tty: Optional[str] = None,
+        pane_id: Optional[str] = None,
+    ) -> str:
+        if event_name == "client-attached":
+            return self.sync(client_tty=client_tty or None, force=True).summary()
+        if event_name == "client-session-changed":
+            return self.sync(client_tty=client_tty or None, force=False).summary()
+        if event_name == "pane-died":
+            rep = self.handle_pane_died(pane_id or "")
+            return rep.summary() if rep is not None else "noop"
+        if event_name == "pane-exited":
+            return self.gc_dead_panes(explicit_pane_id=pane_id or None).summary()
+        if event_name == "after-kill-pane":
+            return self.gc_dead_panes().summary()
+        return f"ignored({event_name})"
+
+    def list_status(
+        self,
+        *,
+        session: Optional[str] = None,
+        pane: Optional[str] = None,
+    ) -> List[PaneRecord]:
+        if pane:
+            ctx = self.tmux.get_pane_context(pane)
+            rec = self.store.get_pane(pane, expected_server=ctx.server_instance)
+            return [rec] if rec is not None else []
+        return self.store.list_records(session_filter=session)
+
+    def summarize(self, *, session: Optional[str] = None) -> List[SessionSummary]:
+        return aggregate_sessions(self.list_status(session=session))
+
+
+def handle_hook_fail_open(
+    provider_name: str,
+    payload: Any,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    logger: Optional[SafeLogger] = None,
+    provider: Optional[ProviderAdapter] = None,
+    route_mode: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Fail-open hook handler: always returns valid provider JSON and never raises."""
+    log = logger or SafeLogger()
+    adapter = provider or get_provider(provider_name)
+    event_name = ""
+    response: Dict[str, Any] = {}
+    try:
+        if not isinstance(payload, Mapping):
+            raise ValueError("invalid hook payload")
+        event_name = str(payload.get("hookEventName", ""))
+        response = adapter.hook_response(payload)
+
+        source = os.environ if env is None else env
+        if not (source.get("TMUX") and source.get("TMUX_PANE")):
+            return response
+
+        skip_reason = adapter.should_skip_delivery()
+        if skip_reason:
+            return response
+
+        event = adapter.parse_hook(payload)
+        if event is None:
+            return response
+
+        tmux, pane_id = TmuxClient.from_env(source)
+        service = StatusService(tmux, logger=log, route_mode=route_mode)
+        service.process_event(pane_id, event)
+    except Exception as exc:
+        source = os.environ if env is None else env
+        suffix = " (not in tmux)" if not source.get("TMUX_PANE") else ""
+        log.write(event_name or "unknown", "-", f"error {type(exc).__name__}{suffix}")
+    return response
