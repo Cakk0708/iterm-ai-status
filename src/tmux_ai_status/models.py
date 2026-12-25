@@ -79,6 +79,7 @@ class StatusEvent:
     run_id: Optional[str] = None
     fully_idle: Optional[bool] = None
     task_label: Optional[str] = None
+    summary_context: Optional[Dict[str, Any]] = None
 
     def __post_init__(self) -> None:
         if self.state not in VALID_STATES:

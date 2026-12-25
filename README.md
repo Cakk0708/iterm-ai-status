@@ -112,7 +112,21 @@ tmux-ai-status sync                         # delta-sync stored state to attache
 tmux-ai-status gc                           # clean up cached iTerm2 entries for dead/killed panes
 tmux-ai-status hooks install|status|uninstall
 tmux-ai-status indicators enable|refresh|disable
+tmux-ai-status summarizer init|status|test   # optional async DeepSeek/OpenAI <=8-char window naming
 ```
+
+### Optional Async DeepSeek / OpenAI-Compatible Window Summarizer
+
+To automatically rename generic tmux windows (like `zsh`) to a concise <=8-character task summary using context (project name, conversation history, latest input) without blocking hooks:
+
+```bash
+PYTHONPATH=src python3 -m tmux_ai_status.cli summarizer init
+# Edit ~/.config/tmux-ai-status/summarizer.json (0600): set "enabled": true and "api_key": "sk-..."
+PYTHONPATH=src python3 -m tmux_ai_status.cli summarizer status
+PYTHONPATH=src python3 -m tmux_ai_status.cli summarizer test "重构多任务状态管理"
+```
+
+API keys and prompts are never committed or written to logs; manually renamed windows are never overwritten.
 
 For isolated AGY hook verification without AGY's built-in OSC 7501 output:
 

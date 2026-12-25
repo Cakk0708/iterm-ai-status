@@ -11,6 +11,12 @@ from tmux_ai_status.core.client_sync import ClientDeliveryCache, ClientSynchroni
 from tmux_ai_status.core.router import StatusRouter, VALID_ROUTES
 from tmux_ai_status.core.state_machine import apply_event
 from tmux_ai_status.core.state_store import TmuxPaneStateStore
+from tmux_ai_status.core.summarizer import (
+    SUMMARY_RUN_OPTION,
+    can_auto_rename_window,
+    load_summarizer_config,
+    spawn_async_summary_worker,
+)
 from tmux_ai_status.models import (
     ACTIVE_RUN_STATES,
     DeliveryReport,
@@ -86,9 +92,11 @@ class StatusService:
         logger: Optional[SafeLogger] = None,
         route_mode: Optional[str] = None,
         allow_unknown_termtype: bool = False,
+        summarizer_config_path: Optional[Path] = None,
     ):
         self.tmux = tmux
         self.store = store or TmuxPaneStateStore(tmux)
+        self.summarizer_config_path = summarizer_config_path
         self.client_cache = client_cache or ClientDeliveryCache(
             tmux.socket_path, cache_dir=self.store.lock_dir
         )
@@ -127,9 +135,11 @@ class StatusService:
         """Persist ``event`` on ``pane_id`` first, then route to outer clients."""
         ctx = self.tmux.get_pane_context(pane_id)
 
-        # Best-effort concise window rename when a task begins or updates its title,
-        # without ever clobbering manually named windows or logging raw prompt text.
-        if event.task_label:
+        # Check whether LLM summarizer is configured & enabled.
+        # When enabled, we skip local raw-prompt truncation ("direct display") and
+        # asynchronously spawn the LLM worker once per new run_id.
+        summarizer_cfg = load_summarizer_config(self.summarizer_config_path)
+        if not summarizer_cfg.is_ready and event.task_label:
             try:
                 new_name = maybe_rename_window(
                     self.tmux,
@@ -174,6 +184,27 @@ class StatusService:
         )
         if stored:
             self._refresh_badges_safe([ctx.window_id])
+
+        # Trigger async LLM window summary at most once per run_id (never blocks hook).
+        if summarizer_cfg.is_ready and event.summary_context and record is not None:
+            try:
+                last_summarized_run = self.tmux.get_window_option(ctx.window_id, SUMMARY_RUN_OPTION)
+                if (
+                    last_summarized_run != record.run_id
+                    and can_auto_rename_window(self.tmux, ctx.window_id, ctx.window_name)
+                ):
+                    # Mark run_id up front so concurrent tool-loop invocations do not double-spawn.
+                    self.tmux.set_window_option(ctx.window_id, SUMMARY_RUN_OPTION, record.run_id)
+                    spawn_async_summary_worker(
+                        socket_path=self.tmux.socket_path,
+                        window_id=ctx.window_id,
+                        run_id=record.run_id,
+                        context=event.summary_context,
+                        config_path=summarizer_cfg.config_path,
+                        work_dir=self.store.lock_dir,
+                    )
+            except (TmuxError, OSError):
+                pass
 
         detail_parts = [f"pane={ctx.pane_id}", report.summary()]
         if event.reason:

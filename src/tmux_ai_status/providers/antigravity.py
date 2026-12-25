@@ -172,18 +172,105 @@ def fetch_conversation_label(
     return None
 
 
-def _extract_task_label(
+def _read_recent_user_inputs(transcript_path: Any, *, max_items: int = 3) -> list[str]:
+    """Read bounded first + latest USER_INPUT entries from AGY transcript.jsonl (fail-open)."""
+    if not transcript_path or not isinstance(transcript_path, str):
+        return []
+    path = Path(transcript_path)
+    if not path.is_file():
+        return []
+    try:
+        # Cap read to avoid large I/O if a transcript ever grew huge.
+        size = path.stat().st_size
+        with path.open("r", encoding="utf-8", errors="ignore") as handle:
+            if size > 512 * 1024:
+                head_lines = [handle.readline() for _ in range(30)]
+                handle.seek(max(0, size - 256 * 1024))
+                tail_lines = handle.read().splitlines()[1:]
+                lines = head_lines + tail_lines
+            else:
+                lines = handle.read().splitlines()
+    except OSError:
+        return []
+
+    found: list[str] = []
+    for line in lines:
+        if "USER_INPUT" not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict) or obj.get("type") != "USER_INPUT":
+            continue
+        content = obj.get("content")
+        if isinstance(content, str) and content.strip():
+            found.append(content.strip()[:200])
+
+    if not found:
+        return []
+    if len(found) <= max_items:
+        return found
+    # Keep the opening goal plus the latest turns for multi-turn context continuity.
+    return [found[0], *found[-(max_items - 1):]]
+
+
+def _extract_summary_context(
     payload: Mapping[str, Any],
     *,
     fetch_title_fn=fetch_conversation_label,
+) -> Optional[Dict[str, Any]]:
+    ctx: Dict[str, Any] = {}
+
+    ws_paths = payload.get("workspacePaths")
+    project_path = ""
+    if isinstance(ws_paths, list) and ws_paths and isinstance(ws_paths[0], str):
+        project_path = ws_paths[0]
+    elif isinstance(payload.get("cwd"), str):
+        project_path = str(payload.get("cwd"))
+    if project_path:
+        ctx["project"] = Path(project_path.rstrip("/")).name
+
+    convo_id = str(payload.get("conversationId") or "").strip()
+    if convo_id and fetch_title_fn is not None:
+        title = fetch_title_fn(convo_id)
+        if title:
+            ctx["conversation_title"] = title[:120]
+
+    latest = ""
+    for key in ("lastUserInput", "prompt"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            latest = val.strip()[:240]
+            break
+
+    history = _read_recent_user_inputs(payload.get("transcriptPath"), max_items=3)
+    if latest and history and history[-1].startswith(latest[:40]):
+        history = history[:-1]
+    if history:
+        ctx["history_inputs"] = history
+    if latest:
+        ctx["latest_input"] = latest
+
+    return ctx if any(k in ctx for k in ("latest_input", "history_inputs", "conversation_title")) else None
+
+
+def _extract_task_label(
+    payload: Mapping[str, Any],
+    *,
+    summary_context: Optional[Mapping[str, Any]] = None,
+    fetch_title_fn=fetch_conversation_label,
 ) -> Optional[str]:
-    # 1. Prefer AGY's own concise AI-generated / custom conversation title when available.
+    if summary_context:
+        if summary_context.get("conversation_title"):
+            return str(summary_context["conversation_title"])
+        if summary_context.get("latest_input"):
+            return str(summary_context["latest_input"])
     convo_id = str(payload.get("conversationId") or "").strip()
     if convo_id and fetch_title_fn is not None:
         title = fetch_title_fn(convo_id)
         if title:
             return title
-    # 2. Instant fallback on Turn 1 before AGY generates a title: latest user input.
     for key in ("conversationTitle", "title", "lastUserInput", "prompt"):
         val = payload.get(key)
         if isinstance(val, str) and val.strip():
@@ -220,12 +307,14 @@ class AntigravityProvider(ProviderAdapter):
                 event_name=event,
             )
         if event == "PreInvocation":
+            sctx = _extract_summary_context(payload, fetch_title_fn=self._fetch_title_fn)
             return StatusEvent(
                 provider=self.name,
                 app=self.app,
                 state=STATE_WORKING,
                 event_name=event,
-                task_label=_extract_task_label(payload, fetch_title_fn=self._fetch_title_fn),
+                task_label=_extract_task_label(payload, summary_context=sctx, fetch_title_fn=self._fetch_title_fn),
+                summary_context=sctx,
             )
         if event != "Stop":
             return None
@@ -247,6 +336,7 @@ class AntigravityProvider(ProviderAdapter):
             # Unknown stop reason is not reliable evidence that the turn finished.
             state = STATE_IDLE
 
+        sctx = _extract_summary_context(payload, fetch_title_fn=self._fetch_title_fn)
         return StatusEvent(
             provider=self.name,
             app=self.app,
@@ -254,7 +344,8 @@ class AntigravityProvider(ProviderAdapter):
             event_name=event,
             reason=reason_safe,
             fully_idle=fully_idle if isinstance(fully_idle, bool) else None,
-            task_label=_extract_task_label(payload, fetch_title_fn=self._fetch_title_fn),
+            task_label=_extract_task_label(payload, summary_context=sctx, fetch_title_fn=self._fetch_title_fn),
+            summary_context=sctx,
         )
 
     def hook_response(self, payload: Optional[Mapping[str, Any]]) -> Dict[str, Any]:

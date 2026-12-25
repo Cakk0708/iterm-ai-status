@@ -116,7 +116,21 @@ tmux-ai-status sync                         # 向附加的 iTerm2 Client 执行�
 tmux-ai-status gc                           # 清理已退出/被杀 Pane 残留记录
 tmux-ai-status hooks install|status|uninstall
 tmux-ai-status indicators enable|refresh|disable
+tmux-ai-status summarizer init|status|test   # 可选：接入 DeepSeek/OpenAI 异步生成 <=8 字窗口标题
 ```
+
+### 可选：DeepSeek / OpenAI 兼容接口异步窗口标题总结
+
+将通用 `zsh` 窗口结合项目名与对话上下文异步总结为 **8 字以内** 的改造目标，直接显示且不阻塞 Hook、不覆盖手动重命名的窗口：
+
+```bash
+PYTHONPATH=src python3 -m tmux_ai_status.cli summarizer init
+# 编辑 ~/.config/tmux-ai-status/summarizer.json（权限 600）：填入 api_key 并将 enabled 设为 true
+PYTHONPATH=src python3 -m tmux_ai-status.cli summarizer status
+PYTHONPATH=src python3 -m tmux_ai_status.cli summarizer test "重构多任务状态管理"
+```
+
+API Key 仅保存在本机 `0600` 配置文件中，绝不入库、绝不写日志。
 
 隔离验证（临时关闭 AGY 原生 OSC 7501 输出）：
 

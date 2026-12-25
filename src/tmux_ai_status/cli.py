@@ -19,6 +19,12 @@ from tmux_ai_status.core.service import (
     handle_hook_fail_open,
     resolve_route_mode,
 )
+from tmux_ai_status.core.summarizer import (
+    execute_summary_job,
+    init_summarizer_config,
+    load_summarizer_config,
+    request_llm_summary,
+)
 from tmux_ai_status.models import STATE_DONE, STATE_WORKING, StatusEvent
 from tmux_ai_status.providers.antigravity import legacy_enabled, set_legacy_enabled
 from tmux_ai_status.terminals.iterm2 import is_supported_direct_client
@@ -273,6 +279,59 @@ def _cmd_uninstall(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_summarizer(args: argparse.Namespace) -> int:
+    cfg_path = Path(args.config).expanduser() if args.config else None
+    if args.action == "init":
+        path, created = init_summarizer_config(cfg_path, force=args.force)
+        if created:
+            print(f"Created summarizer config (mode 0600): {path}")
+            print("Fill in `api_key` and set `\"enabled\": true` to activate DeepSeek window summarization.")
+        else:
+            print(f"Summarizer config already exists (not overwritten): {path}")
+            print("Pass --force to reset it.")
+        return 0
+
+    cfg = load_summarizer_config(cfg_path)
+    if args.action == "status":
+        print("Config path:", cfg.config_path)
+        print("Exists:", cfg.config_path.exists())
+        print("Enabled:", cfg.enabled)
+        print("Ready:", cfg.is_ready)
+        print("Provider:", cfg.provider)
+        print("Model:", cfg.model)
+        print("Base URL:", cfg.base_url)
+        print("Max chars:", cfg.max_chars)
+        print("API key:", f"configured (len={len(cfg.api_key)})" if cfg.api_key else "missing")
+        return 0
+
+    # action == "test"
+    if not cfg.is_ready:
+        raise RuntimeError(
+            f"summarizer not ready (check {cfg.config_path}: ensure enabled=true and api_key is set)"
+        )
+    prompt_text = " ".join(args.text).strip() or "帮我排查登录态失效并重构鉴权中间件"
+    ctx = {
+        "project": args.project or Path.cwd().name,
+        "latest_input": prompt_text,
+    }
+    t0 = time.monotonic()
+    title = request_llm_summary(ctx, cfg)
+    ms = round((time.monotonic() - t0) * 1000)
+    print(f"Summary ({ms}ms): {title}")
+    return 0
+
+
+def _cmd_summarize_worker(args: argparse.Namespace) -> int:
+    """Internal detached background worker for async LLM window title summarization."""
+    try:
+        title = execute_summary_job(Path(args.job_file))
+        if title:
+            SafeLogger().write("summarize", "-", "updated")
+    except Exception as exc:
+        SafeLogger().write("summarize", "-", f"error {type(exc).__name__}")
+    return 0
+
+
 def _cmd_tmux_event(args: argparse.Namespace) -> int:
     """Internal fail-open entrypoint called by managed tmux lifecycle hooks."""
     try:
@@ -304,6 +363,15 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "enabled; plugin will skip duplicate events" if legacy_enabled() else "absent or disabled",
     )
     print("Log:", logger.log_path)
+    sum_cfg = load_summarizer_config()
+    if sum_cfg.is_ready:
+        print(
+            f"Summarizer: ready ({sum_cfg.provider}/{sum_cfg.model}, max_chars={sum_cfg.max_chars}, "
+            f"config={sum_cfg.config_path})"
+        )
+    else:
+        reason = "disabled" if not sum_cfg.enabled else "missing api_key"
+        print(f"Summarizer: inactive ({reason}, config={sum_cfg.config_path})")
 
     if inside and tmux_bin:
         try:
@@ -430,6 +498,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_uninst.add_argument("--dry-run", action="store_true", help="Print actions without making changes.")
     p_uninst.set_defaults(func=_cmd_uninstall)
 
+    p_sum = sub.add_parser("summarizer", help="Manage optional DeepSeek/OpenAI window title summarizer.")
+    p_sum.add_argument("action", choices=("init", "status", "test"))
+    p_sum.add_argument("text", nargs="*", help="Sample prompt text for `test`.")
+    p_sum.add_argument("--config", help="Override summarizer config path.")
+    p_sum.add_argument("--project", help="Project name for `test`.")
+    p_sum.add_argument("--force", action="store_true", help="Overwrite existing config on `init`.")
+    p_sum.set_defaults(func=_cmd_summarizer)
+
     p_ev = sub.add_parser("_tmux-event", help=argparse.SUPPRESS)
     p_ev.add_argument("--event", required=True)
     p_ev.add_argument("--socket", required=True)
@@ -437,6 +513,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--pane", default="")
     p_ev.add_argument("--allow-unknown-termtype", action="store_true")
     p_ev.set_defaults(func=_cmd_tmux_event)
+
+    p_sw = sub.add_parser("_summarize-worker", help=argparse.SUPPRESS)
+    p_sw.add_argument("--job-file", required=True)
+    p_sw.set_defaults(func=_cmd_summarize_worker)
 
     return parser
 
