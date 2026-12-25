@@ -27,10 +27,11 @@ PREV_FORMAT_OPTIONS = {
     "window-status-current-format": "@ai_prev_window_status_current_format",
 }
 LEGACY_INDICATOR_SNIPPET = "#{?@ai_window_status, #{@ai_window_status},}"
-INDICATOR_FORMAT_SNIPPET = "#{?@ai_window_status, #{@ai_window_status},}"
+LEGACY_SPACED_FLAGS_TOKEN = "#{?@ai_window_status, #{@ai_window_status},}#{?window_flags,#{?@ai_window_status, ,}#{window_flags}, }"
+INDICATOR_FORMAT_SNIPPET = "#{?@ai_window_status,#{@ai_window_status},}"
 DEFAULT_WINDOW_FORMAT = "#I:#W#{?window_flags,#{window_flags}, }"
 DEFAULT_FLAGS_TOKEN = "#{?window_flags,#{window_flags}, }"
-MANAGED_FLAGS_TOKEN = "#{?@ai_window_status, #{@ai_window_status},}#{?window_flags,#{?@ai_window_status, ,}#{window_flags}, }"
+MANAGED_FLAGS_TOKEN = "#{?@ai_window_status,#{@ai_window_status},}#{?window_flags,#{window_flags}, }"
 
 GENERIC_WINDOW_NAMES = frozenset({
     "",
@@ -147,16 +148,15 @@ def condense_task_label(raw: Optional[str], *, max_width: int = 18) -> Optional[
 
 
 def _apply_indicator_to_format(fmt: str) -> str:
-    """Insert ``@ai_window_status`` cleanly before window flags (e.g. ``4:标题 ✓ *``)."""
-    # Strip any older suffix form first so upgrades are clean and idempotent.
-    cleaned = fmt.replace(MANAGED_FLAGS_TOKEN, DEFAULT_FLAGS_TOKEN)
-    cleaned = cleaned.replace(LEGACY_INDICATOR_SNIPPET, "")
+    """Insert ``@ai_window_status`` compactly before window flags (e.g. ``4:标题[✓]*``)."""
+    # Strip any older forms first so upgrades are clean and idempotent.
+    cleaned = _strip_indicator_from_format(fmt)
     if DEFAULT_FLAGS_TOKEN in cleaned:
         return cleaned.replace(DEFAULT_FLAGS_TOKEN, MANAGED_FLAGS_TOKEN, 1)
     if "#{window_flags}" in cleaned:
         return cleaned.replace(
             "#{window_flags}",
-            "#{?@ai_window_status, #{@ai_window_status} ,}#{window_flags}",
+            "#{?@ai_window_status,#{@ai_window_status},}#{window_flags}",
             1,
         )
     return cleaned + INDICATOR_FORMAT_SNIPPET
@@ -164,8 +164,11 @@ def _apply_indicator_to_format(fmt: str) -> str:
 
 def _strip_indicator_from_format(fmt: str) -> str:
     cleaned = fmt.replace(MANAGED_FLAGS_TOKEN, DEFAULT_FLAGS_TOKEN)
+    cleaned = cleaned.replace(LEGACY_SPACED_FLAGS_TOKEN, DEFAULT_FLAGS_TOKEN)
     cleaned = cleaned.replace("#{?@ai_window_status, #{@ai_window_status} ,}#{window_flags}", "#{window_flags}")
+    cleaned = cleaned.replace("#{?@ai_window_status,#{@ai_window_status},}#{window_flags}", "#{window_flags}")
     cleaned = cleaned.replace(LEGACY_INDICATOR_SNIPPET, "")
+    cleaned = cleaned.replace(INDICATOR_FORMAT_SNIPPET, "")
     return cleaned
 
 

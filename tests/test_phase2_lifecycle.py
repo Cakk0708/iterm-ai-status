@@ -389,7 +389,7 @@ class Phase2LifecycleIntegrationTests(unittest.TestCase):
         self.assertIn(INDICATOR_FORMAT_SNIPPET, self.tmux.get_global_option("window-status-format"))
         self.assertEqual(self.tmux.get_global_option("status-right"), continuum_right)
 
-        # Verify exact rendered status layout: `<index>:<name> [✓] *` (badge before flag, spaced)
+        # Verify exact rendered status layout: `<index>:<name>[✓]*` (compact, no extra spaces)
         p_a0 = self.panes["sessA:wA0"]
         self.tmux.rename_window(p_a0.window_id, "提交本次改造")
         self.tmux.set_window_option(p_a0.window_id, WINDOW_BADGE_OPTION, "[✓]")
@@ -397,7 +397,7 @@ class Phase2LifecycleIntegrationTests(unittest.TestCase):
             "display-message", "-p", "-t", p_a0.pane_id,
             self.tmux.get_global_option("window-status-current-format"),
         ).stdout.rstrip("\r\n")
-        self.assertEqual(rendered, "0:提交本次改造 [✓] *")
+        self.assertEqual(rendered, "0:提交本次改造[✓]*")
 
         # Install managed [98] hooks and verify live client-session-changed hook triggers sync
         install_hooks(self.tmux, extra_args=["--allow-unknown-termtype"])
