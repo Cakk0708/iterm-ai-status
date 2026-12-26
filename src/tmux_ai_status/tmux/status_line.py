@@ -15,13 +15,14 @@ import re
 import unicodedata
 from typing import Dict, Iterable, List, Optional
 
-from tmux_ai_status.core.aggregator import aggregate_window, render_window_badge
+from tmux_ai_status.core.aggregator import aggregate_window, effective_bucket, render_window_badge
 from tmux_ai_status.models import PaneRecord
 from tmux_ai_status.tmux.client import TmuxClient
 
 WINDOW_BADGE_OPTION = "@ai_window_status"
 AUTO_NAME_OPTION = "@ai_auto_window_name"
 PREV_BELL_STYLE_OPTION = "@ai_prev_bell_style"
+PREV_BELL_ACTION_OPTION = "@ai_prev_bell_action"
 PREV_FORMAT_OPTIONS = {
     "window-status-format": "@ai_prev_window_status_format",
     "window-status-current-format": "@ai_prev_window_status_current_format",
@@ -206,7 +207,41 @@ def enable_window_indicators(tmux: TmuxClient) -> bool:
                 tmux.set_global_option(PREV_BELL_STYLE_OPTION, cur_bell_style)
             tmux.set_global_window_option("window-status-bell-style", "default")
             changed = True
+
+    silence_bell_pref = (tmux.get_global_option("@ai-status-silence-bell") or "on").strip().lower()
+    if silence_bell_pref not in ("off", "0", "false", "no", "keep"):
+        if silence_tmux_bell(tmux):
+            changed = True
     return changed
+
+
+def silence_tmux_bell(tmux: TmuxClient) -> bool:
+    """Non-destructively set tmux ``bell-action none`` so raw terminal BEL never beeps.
+
+    Saves the previous ``bell-action`` value in ``@ai_prev_bell_action`` so
+    ``restore_tmux_bell`` / ``disable_window_indicators`` can cleanly roll back.
+    """
+    cur_action = tmux.get_global_option("bell-action")
+    if cur_action == "none":
+        return False
+    if cur_action and not tmux.get_global_option(PREV_BELL_ACTION_OPTION):
+        tmux.set_global_option(PREV_BELL_ACTION_OPTION, cur_action)
+    tmux.set_global_option("bell-action", "none")
+    return True
+
+
+def restore_tmux_bell(tmux: TmuxClient) -> bool:
+    """Restore tmux ``bell-action`` to its pre-plugin value if saved."""
+    prev_action = tmux.get_global_option(PREV_BELL_ACTION_OPTION)
+    if not prev_action:
+        return False
+    tmux.set_global_option("bell-action", prev_action)
+    tmux.run("set-option", "-gu", PREV_BELL_ACTION_OPTION, check=False)
+    return True
+
+
+def is_tmux_bell_silenced(tmux: TmuxClient) -> bool:
+    return (tmux.get_global_option("bell-action") or "").strip().lower() == "none"
 
 
 def disable_window_indicators(tmux: TmuxClient) -> bool:
@@ -227,6 +262,9 @@ def disable_window_indicators(tmux: TmuxClient) -> bool:
     if prev_bell:
         tmux.set_global_window_option("window-status-bell-style", prev_bell)
         tmux.run("set-option", "-gu", PREV_BELL_STYLE_OPTION, check=False)
+        changed = True
+
+    if restore_tmux_bell(tmux):
         changed = True
 
     for _, _, wid, _ in tmux.list_all_windows():
@@ -277,28 +315,35 @@ def refresh_window_badges(
     *,
     window_ids: Optional[Iterable[str]] = None,
     ascii_only: bool = False,
+    show_background: bool = True,
+    show_provider: bool = False,
 ) -> Dict[str, str]:
     """Recompute and persist ``@ai_window_status`` for affected (or all) windows."""
     by_window: Dict[str, List[PaneRecord]] = {}
-    for rec in records:
+    for rec in {r.pane_id: r for r in records}.values():
         by_window.setdefault(rec.window_id, []).append(rec)
 
-    all_windows = tmux.list_all_windows()
-    win_meta: Dict[str, tuple[str, str]] = {}
-    for sid, _, wid, wname in all_windows:
-        win_meta.setdefault(wid, (sid, wname))
-
-    target_wids = list(win_meta.keys()) if window_ids is None else list(dict.fromkeys(window_ids))
+    fmt = "#{window_id}\t#{session_id}\t#{@ai_window_status}\t#{window_name}"
+    rows = tmux.run("list-windows", "-a", "-F", fmt).stdout
+    targets = set(window_ids) if window_ids is not None else None
     updated: Dict[str, str] = {}
-    for wid in target_wids:
-        if wid not in win_meta:
+    for row in rows.splitlines():
+        fields = row.split("\t", 3)
+        if len(fields) != 4:
             continue
-        sid, wname = win_meta[wid]
+        wid, sid, previous, wname = fields
+        if wid in updated or (targets is not None and wid not in targets):
+            continue
         summary = aggregate_window(sid, wid, wname, by_window.get(wid, []))
-        badge = render_window_badge(summary, ascii_only=ascii_only)
+        badge = render_window_badge(summary, ascii_only=ascii_only, show_background=show_background)
+        if show_provider and badge:
+            apps = sorted({r.app for r in summary.records if effective_bucket(r) not in ("idle", "done_read")})
+            badge = f"[{'+'.join(apps)} {badge[1:]}"
+        updated[wid] = badge
+        if previous == badge:
+            continue
         if badge:
             tmux.set_window_option(wid, WINDOW_BADGE_OPTION, badge)
         else:
             tmux.unset_window_option(wid, WINDOW_BADGE_OPTION)
-        updated[wid] = badge
     return updated

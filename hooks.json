@@ -6,6 +6,22 @@
     "PreInvocation": [
       {"type": "command", "command": "python3 ./scripts/status.py --hook", "timeout": 5}
     ],
+    "PreToolUse": [
+      {
+        "matcher": "ask_question",
+        "hooks": [
+          {"type": "command", "command": "python3 ./scripts/status.py --hook", "timeout": 5}
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "ask_question",
+        "hooks": [
+          {"type": "command", "command": "python3 ./scripts/status.py --hook", "timeout": 5}
+        ]
+      }
+    ],
     "Stop": [
       {"type": "command", "command": "python3 ./scripts/status.py --hook", "timeout": 5}
     ]

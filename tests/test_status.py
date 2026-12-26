@@ -24,6 +24,26 @@ class StatusTests(unittest.TestCase):
     def test_states(self):
         self.assertEqual(status.status_for_event({"hookEventName": "SessionStart"}), "idle")
         self.assertEqual(status.status_for_event({"hookEventName": "PreInvocation"}), "working")
+        self.assertEqual(
+            status.status_for_event({
+                "hookEventName": "PreToolUse",
+                "toolCall": {"id": "toolu_1", "name": "ask_question", "args": {}},
+            }),
+            "blocked",
+        )
+        self.assertEqual(
+            status.status_for_event({
+                "hookEventName": "PostToolUse",
+                "toolCall": {"id": "toolu_1", "name": "ask_question", "args": {}},
+            }),
+            "working",
+        )
+        self.assertIsNone(
+            status.status_for_event({
+                "hookEventName": "PreToolUse",
+                "toolCall": {"id": "toolu_2", "name": "run_command", "args": {}},
+            })
+        )
         for reason, fully_idle, expected in [
             ("NO_TOOL_CALL", True, "done"),
             ("NO_TOOL_CALL", False, "working"),

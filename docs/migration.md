@@ -84,7 +84,11 @@ set -g @ai-status-window-indicators 'on'
 ./scripts/install.sh --indicators
 ```
 
-Managed hooks use dedicated index `[98]` (`client-attached[98]`, `client-session-changed[98]`, `after-kill-pane[98]`, `pane-exited[98]`, `pane-died[98]`) and never clobber existing `[0]` user hooks. Window indicators append only `#{?@ai_window_status, #{@ai_window_status},}` to `window-status-format` / `window-status-current-format` and never touch `status-right`.
+The eight managed hooks use index `[98]` and preserve user hooks at index `[0]`. They cover client attachment and session changes, pane exit and removal, window linking and unlinking, and layout changes. Window indicators use `@ai_window_status` and leave `status-right` untouched.
+
+### Optional aggregate tab titles
+
+Window badges and session titles have separate switches. Add `set -g @ai-status-session-title 'on'` before the plugin loads in `~/.tmux.conf` for future sessions. Run `./scripts/install.sh --session-title` inside the target tmux server to enable titles immediately. See the [session title change summary (Chinese)](2026-12-26-session-titles.md) for examples, verification and rollback.
 
 ---
 

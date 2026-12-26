@@ -8,17 +8,24 @@ import tempfile
 import termios
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 _SRC = Path(__file__).resolve().parents[1] / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
+if __package__:
+    from ._notification_guard import isolate_notifications
+else:
+    from _notification_guard import isolate_notifications
+
 from tmux_ai_status.core.aggregator import (
     aggregate_sessions,
     aggregate_window,
     priority_state_for_records,
     render_window_badge,
+    render_session_badge,
 )
 from tmux_ai_status.core.client_sync import ClientDeliveryCache, desired_osc_state
 from tmux_ai_status.core.router import StatusRouter
@@ -40,6 +47,7 @@ from tmux_ai_status.providers.antigravity import AntigravityProvider
 from tmux_ai_status.terminals.osc7501 import task_id_for_pane
 from tmux_ai_status.tmux.client import TmuxClient
 from tmux_ai_status.tmux.hooks import install_hooks, list_installed_hooks, uninstall_hooks
+from tmux_ai_status.tmux.titles import configure_titles
 from tmux_ai_status.tmux.status_line import (
     INDICATOR_FORMAT_SNIPPET,
     WINDOW_BADGE_OPTION,
@@ -70,6 +78,20 @@ def _rec(pane_id: str, state: str, *, unread: bool = False, window_id: str = "@1
 
 
 class AggregatorAndBadgeUnitTests(unittest.TestCase):
+    def test_session_title_modes_and_ack(self):
+        records = [_rec(f"%{idx}", state, unread=True) for idx, state in enumerate((
+            STATE_DONE, STATE_WAITING, STATE_WORKING, STATE_ERROR, STATE_BACKGROUND,
+            STATE_UNKNOWN, STATE_WORKING,
+        ))]
+        records.append(_rec("%7", STATE_ERROR, unread=False))
+        summary = aggregate_sessions(records)[0]
+        self.assertEqual(render_session_badge(summary), "[?1 ✗1 ✓1 …2 ↻1 ~1]")
+        self.assertEqual(render_session_badge(summary, ascii_only=True, show_background=False), "[?1 !1 v1 *3 ~1]")
+        self.assertEqual(render_session_badge(summary, mode="detailed"), "[等待1 失败1 完成1 运行2 后台1 未知1]")
+        self.assertEqual(render_session_badge(summary, mode="progress"), "[1/7 ?1 ✗1 …2 ↻1 ~1]")
+        self.assertEqual(render_session_badge(summary, mode="native"), "")
+        self.assertEqual(render_session_badge(aggregate_sessions(records[-1:])[0]), "")
+
     def test_priority_ordering_and_badges(self) -> None:
         r_idle = _rec("%1", STATE_IDLE)
         r_work = _rec("%2", STATE_WORKING)
@@ -86,10 +108,11 @@ class AggregatorAndBadgeUnitTests(unittest.TestCase):
         self.assertEqual(priority_state_for_records([r_err, r_wait]), STATE_WAITING)
 
         win = aggregate_window("$1", "@1", "agy", [r_work, r_bg, r_done_unread])
-        self.assertEqual(win.working, 2)
+        self.assertEqual(win.working, 1)
+        self.assertEqual(win.background, 1)
         self.assertEqual(win.unread_done, 1)
-        self.assertEqual(render_window_badge(win), "[✓…2]")
-        self.assertEqual(render_window_badge(win, ascii_only=True), "[v*2]")
+        self.assertEqual(render_window_badge(win), "[✓…↻]")
+        self.assertEqual(render_window_badge(win, ascii_only=True), "[v*+]")
 
         # Idle + read-done produce empty badge so status bar stays quiet
         quiet = aggregate_window("$1", "@1", "agy", [r_idle, r_done_read])
@@ -197,6 +220,7 @@ class Phase2LifecycleIntegrationTests(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.TemporaryDirectory()
+        isolate_notifications(self, self.tmpdir.name)
         self.socket_path = str(Path(self.tmpdir.name) / "tmux.sock")
         self.state_dir = Path(self.tmpdir.name) / "state"
         self.log_path = Path(self.tmpdir.name) / "status.log"
@@ -251,6 +275,98 @@ class Phase2LifecycleIntegrationTests(unittest.TestCase):
             allow_unknown_termtype=True,
             summarizer_config_path=Path(self.tmpdir.name) / "no-summarizer.json",
         )
+
+    def test_title_mixed_providers_linked_session_and_live_pty(self):
+        svc = self._service()
+        self.tmux.set_global_option("set-titles-string", "#S / #W")
+        configure_titles(self.tmux, True)
+        configure_titles(self.tmux, True)
+        configure_titles(self.tmux, True, panes=True)
+        a0 = self.panes["sessA:wA0"]
+        a1 = self.panes["sessA:wA1"]
+        b0 = self.panes["sessB:wB0"]
+        self._raw_tmux("link-window", "-d", "-s", a1.window_id, "-t", "sessB:2")
+        client = self._attach("sessA")
+        def title(session):
+            return self._raw_tmux("display-message", "-p", "-t", session + ":", "#{E:set-titles-string}").stdout.strip()
+        svc.handle_hook_payload("codex", {"hook_event_name": "UserPromptSubmit"}, a0.pane_id)
+        svc.handle_hook_payload("claude", {"hook_event_name": "PermissionRequest"}, a1.pane_id)
+        svc.handle_hook_payload("antigravity", {"hookEventName": "Stop", "fullyIdle": False}, b0.pane_id,
+                                provider=AntigravityProvider(check_legacy_fn=lambda: False))
+        self.assertEqual(title("sessA"), "sessA [?1 …1] / wA0")
+        self.assertEqual(title("sessB"), "sessB [?1 ↻1] / wB0")
+        self.assertEqual(self.tmux.get_window_option(a1.window_id, WINDOW_BADGE_OPTION), "[?]")
+        self.assertEqual(self.tmux.get_pane_option(a1.pane_id, "@ai_pane_status"), "claude [?]")
+        self.assertIn(b"\x1b]0;" + title("sessA").encode(), client.drain())
+        svc.handle_hook_payload("claude", {"hook_event_name": "Stop"}, a1.pane_id)
+        self.assertEqual(title("sessA"), "sessA [✓1 …1] / wA0")
+        self.assertEqual(title("sessB"), "sessB [✓1 ↻1] / wB0")
+        self.assertEqual(svc.summarize(session="sessB")[0].to_dict()["counts"]["background"], 1)
+        self._raw_tmux("unlink-window", "-t", "sessB:2")
+        svc.handle_tmux_hook_event("window-unlinked")
+        self.assertEqual(title("sessB"), "sessB [↻] / wB0")
+        svc.ack_pane(a1.pane_id)
+        self.assertEqual(title("sessA"), "sessA […] / wA0")
+        svc.clear_pane(a0.pane_id)
+        self.assertEqual(title("sessA"), "sessA / wA0")
+        self._raw_tmux("kill-window", "-t", a1.window_id)
+        svc.gc_dead_panes()
+        self.assertEqual(title("sessA"), "sessA / wA0")
+        configure_titles(self.tmux, False, panes=True)
+        configure_titles(self.tmux, False)
+        configure_titles(self.tmux, False)
+        self.assertEqual(self.tmux.get_global_option("set-titles-string"), "#S / #W")
+        self.assertEqual(self.tmux.get_global_option("set-titles"), "off")
+        self.assertEqual(self.tmux.get_global_window_option("pane-border-status"), "off")
+        self.assertIsNone(self.tmux.get_pane_option(b0.pane_id, "@ai_pane_status"))
+
+    def test_mixed_panes_options_and_last_pane_removal(self):
+        svc = self._service()
+        configure_titles(self.tmux, True)
+        a0 = self.panes["sessA:wA0"]
+        a1 = self._raw_tmux("split-window", "-d", "-t", a0.pane_id, "-P", "-F", "#{pane_id}", "sleep 60").stdout.strip()
+        def badge():
+            return self._raw_tmux("display-message", "-p", "-t", a0.pane_id, "#{@ai_session_status}").stdout.strip()
+        svc.process_event(a0.pane_id, StatusEvent("antigravity", "agy", STATE_BACKGROUND, "Stop"))
+        svc.process_event(a1, StatusEvent("claude", "claude", STATE_ERROR, "StopFailure"))
+        self.assertEqual(badge(), "[✗1 ↻1]")
+        self.tmux.set_global_option("@ai-status-show-background", "off")
+        self.tmux.set_global_option("@ai-status-show-provider", "on")
+        self.tmux.set_global_option("@ai-status-ascii", "on")
+        svc.refresh_displays()
+        self.assertEqual(badge(), "[!1 *1]")
+        self.assertEqual(self.tmux.get_window_option(a0.window_id, WINDOW_BADGE_OPTION), "[agy+claude !*]")
+        svc.ack_pane(a1)
+        self.assertEqual(badge(), "[*]")
+        self.tmux.set_global_option("@ai-status-hide-acknowledged", "off")
+        svc.refresh_displays()
+        self.assertEqual(badge(), "[!1 *1]")
+        self.assertFalse(self.store.get_pane(a1).unread)
+        svc.clear_pane(a0.pane_id)
+        self._raw_tmux("kill-pane", "-t", a1)
+        svc.gc_dead_panes()
+        self.assertEqual(badge(), "")
+
+    def test_hook_without_utf8_locale_preserves_title(self):
+        self.tmux.set_global_option("set-titles-string", "#S / 中文 #W")
+        with patch.dict(os.environ, {"LC_ALL": "C"}, clear=True):
+            configure_titles(self.tmux, True)
+            configure_titles(self.tmux, False)
+        self.assertEqual(self.tmux.get_global_option("set-titles-string"), "#S / 中文 #W")
+
+    def test_custom_titles_and_user_edits(self):
+        custom = "  #W - #S "
+        self.tmux.set_global_option("set-titles", "on")
+        self.tmux.set_global_option("set-titles-string", custom)
+        self.tmux.set_global_window_option("pane-border-status", "bottom")
+        configure_titles(self.tmux, True)
+        configure_titles(self.tmux, True, panes=True)
+        self._raw_tmux("set", "-ag", "set-titles-string", " edited")
+        configure_titles(self.tmux, False)
+        configure_titles(self.tmux, False, panes=True)
+        self.assertEqual(self._raw_tmux("show", "-gv", "set-titles-string").stdout, custom + " edited\n")
+        self.assertEqual(self.tmux.get_global_option("set-titles"), "on")
+        self.assertEqual(self.tmux.get_global_window_option("pane-border-status"), "bottom")
 
     def test_t06_t19_session_switch_delta_sync_and_no_churn(self) -> None:
         svc = self._service()
@@ -401,7 +517,7 @@ class Phase2LifecycleIntegrationTests(unittest.TestCase):
 
         # Install managed [98] hooks and verify live client-session-changed hook triggers sync
         install_hooks(self.tmux, extra_args=["--allow-unknown-termtype"])
-        self.assertEqual(len(list_installed_hooks(self.tmux)), 5)
+        self.assertEqual(len(list_installed_hooks(self.tmux)), 8)
         self.assertTrue(any("client-attached[0]" in h for h in self.tmux.list_global_hooks()))
 
         # Populate a done state in sessB using default cache dir (matching _tmux-event),

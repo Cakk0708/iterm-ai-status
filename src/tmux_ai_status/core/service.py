@@ -3,17 +3,26 @@ from __future__ import annotations
 
 import datetime
 import os
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from tmux_ai_status.core.aggregator import SessionSummary, aggregate_sessions
 from tmux_ai_status.core.client_sync import ClientDeliveryCache, ClientSynchronizer, SyncReport
+from tmux_ai_status.core.notifier import (
+    VALID_OVERRIDE_MODES,
+    load_notifier_config,
+    notification_source,
+    spawn_async_notify_worker,
+)
 from tmux_ai_status.core.router import StatusRouter, VALID_ROUTES
 from tmux_ai_status.core.state_machine import apply_event
 from tmux_ai_status.core.state_store import TmuxPaneStateStore
 from tmux_ai_status.core.summarizer import (
+    SUMMARY_INPUT_HASH_OPTION,
     SUMMARY_RUN_OPTION,
     can_auto_rename_window,
+    compute_summary_fingerprint,
     load_summarizer_config,
     spawn_async_summary_worker,
 )
@@ -23,11 +32,16 @@ from tmux_ai_status.models import (
     PaneContext,
     PaneRecord,
     STATE_UNKNOWN,
+    STATE_DONE,
+    STATE_ERROR,
     StatusEvent,
 )
 from tmux_ai_status.providers import antigravity as _antigravity  # noqa: F401 - register built-in
+from tmux_ai_status.providers import claude as _claude  # noqa: F401 - register built-in
+from tmux_ai_status.providers import codex as _codex  # noqa: F401 - register built-in
 from tmux_ai_status.providers.base import ProviderAdapter, get_provider
 from tmux_ai_status.tmux.client import TmuxClient, TmuxError
+from tmux_ai_status.tmux.titles import refresh_titles
 from tmux_ai_status.tmux.status_line import maybe_rename_window, refresh_window_badges
 
 DEFAULT_CONFIG_DIR = Path.home() / ".gemini" / "config"
@@ -59,6 +73,19 @@ class SafeLogger:
                 handle.write(line)
         except OSError:
             pass
+
+
+def _resolve_tmux_notify_override(tmux: TmuxClient, pane_id: str) -> str:
+    """Resolve optional tmux @ai-status-notify override (pane -> window -> session -> global)."""
+    try:
+        res = tmux.run("display-message", "-p", "-t", pane_id, "#{@ai-status-notify}")
+        raw = res.stdout if isinstance(getattr(res, "stdout", None), str) else ""
+        val = raw.strip().lower()
+        if val in VALID_OVERRIDE_MODES:
+            return val
+    except (TmuxError, OSError, AttributeError):
+        pass
+    return ""
 
 
 def resolve_route_mode(
@@ -93,10 +120,12 @@ class StatusService:
         route_mode: Optional[str] = None,
         allow_unknown_termtype: bool = False,
         summarizer_config_path: Optional[Path] = None,
+        notifier_config_path: Optional[Path] = None,
     ):
         self.tmux = tmux
         self.store = store or TmuxPaneStateStore(tmux)
         self.summarizer_config_path = summarizer_config_path
+        self.notifier_config_path = notifier_config_path
         self.client_cache = client_cache or ClientDeliveryCache(
             tmux.socket_path, cache_dir=self.store.lock_dir
         )
@@ -120,10 +149,29 @@ class StatusService:
         )
         self.logger = logger or SafeLogger()
 
+    def refresh_displays(self, window_ids: Optional[List[str]] = None, *, ascii_only: bool = False) -> int:
+        # Serialize snapshot + write so an older hook cannot publish stale counters.
+        with self.store.server_lock():
+            records = self.store.list_records()
+            fmt = (
+                "#{==:#{@ai-status-ascii},on}|#{==:#{@ai-status-show-background},off}|"
+                "#{==:#{@ai-status-show-provider},on}|#{==:#{@ai-status-hide-acknowledged},off}"
+            )
+            options = self.tmux.run("display-message", "-p", fmt).stdout.strip()
+            ascii_mode, merge_background, provider, include_read = options.split("|")
+            if include_read == "1":
+                records = [replace(r, unread=True) if r.state in (STATE_DONE, STATE_ERROR) else r
+                           for r in records]
+            ascii_only = ascii_only or ascii_mode == "1"
+            refresh_titles(self.tmux, records, ascii_only=ascii_only, show_background=merge_background != "1")
+            return len(refresh_window_badges(
+                self.tmux, records, window_ids=window_ids, ascii_only=ascii_only,
+                show_background=merge_background != "1", show_provider=provider == "1",
+            ))
+
     def _refresh_badges_safe(self, window_ids: Optional[List[str]] = None) -> None:
         try:
-            records = self.store.list_records()
-            refresh_window_badges(self.tmux, records, window_ids=window_ids)
+            self.refresh_displays(window_ids)
         except (TmuxError, OSError):
             pass
 
@@ -182,23 +230,30 @@ class StatusService:
             changed=changed,
             store_error=store_error,
         )
-        if stored:
+        if stored and changed:
             self._refresh_badges_safe([ctx.window_id])
 
-        # Trigger async LLM window summary at most once per run_id (never blocks hook).
+        # Trigger async LLM window summary on new run_id OR new user input (never blocks hook).
         if summarizer_cfg.is_ready and event.summary_context and record is not None:
             try:
                 last_summarized_run = self.tmux.get_window_option(ctx.window_id, SUMMARY_RUN_OPTION)
+                last_input_hash = self.tmux.get_window_option(ctx.window_id, SUMMARY_INPUT_HASH_OPTION)
+                input_hash = compute_summary_fingerprint(event.summary_context)
+                run_changed = last_summarized_run != record.run_id
+                input_changed = bool(input_hash) and input_hash != last_input_hash
                 if (
-                    last_summarized_run != record.run_id
+                    (run_changed or input_changed)
                     and can_auto_rename_window(self.tmux, ctx.window_id, ctx.window_name)
                 ):
-                    # Mark run_id up front so concurrent tool-loop invocations do not double-spawn.
+                    # Mark run_id & input_hash up front so concurrent tool-loop invocations do not double-spawn.
                     self.tmux.set_window_option(ctx.window_id, SUMMARY_RUN_OPTION, record.run_id)
+                    if input_hash:
+                        self.tmux.set_window_option(ctx.window_id, SUMMARY_INPUT_HASH_OPTION, input_hash)
                     spawn_async_summary_worker(
                         socket_path=self.tmux.socket_path,
                         window_id=ctx.window_id,
                         run_id=record.run_id,
+                        input_hash=input_hash,
                         context=event.summary_context,
                         config_path=summarizer_cfg.config_path,
                         work_dir=self.store.lock_dir,
@@ -207,6 +262,35 @@ class StatusService:
                 pass
 
         detail_parts = [f"pane={ctx.pane_id}", report.summary()]
+        # Trigger async audio / TTS notification on meaningful state transitions (never blocks hook).
+        if changed and record is not None:
+            try:
+                notifier_cfg = load_notifier_config(self.notifier_config_path)
+                override_mode = _resolve_tmux_notify_override(self.tmux, ctx.pane_id) if notifier_cfg.enabled else ""
+                if notifier_cfg.should_notify(
+                    record.state,
+                    window_active=ctx.window_active,
+                    override_mode=override_mode or None,
+                ):
+                    detail_parts.append(notification_source(record.provider, record.run_id))
+                    queued = spawn_async_notify_worker(
+                        pane_id=ctx.pane_id,
+                        state=record.state,
+                        session_name=ctx.session_name,
+                        window_name=ctx.window_name,
+                        provider=record.app or record.provider,
+                        source_provider=record.provider,
+                        run_id=record.run_id,
+                        window_active=ctx.window_active,
+                        override_mode=override_mode,
+                        log_path=self.logger.log_path,
+                        config_path=notifier_cfg.config_path,
+                        work_dir=self.store.lock_dir,
+                    )
+                    detail_parts.append("notify=queued" if queued else "notify=failed")
+            except OSError:
+                detail_parts.append("notify=failed")
+
         if event.reason:
             detail_parts.append(f"reason={event.reason}")
         if event.fully_idle is not None:
@@ -227,7 +311,11 @@ class StatusService:
 
         skip_reason = adapter.should_skip_delivery()
         if skip_reason:
-            event_name = str(payload.get("hookEventName", "")) if isinstance(payload, Mapping) else "unknown"
+            event_name = (
+                str(payload.get("hookEventName") or payload.get("hook_event_name") or "")
+                if isinstance(payload, Mapping)
+                else "unknown"
+            )
             self.logger.write(event_name or "unknown", "-", f"skipped ({skip_reason})")
             return response, None
 
@@ -319,6 +407,7 @@ class StatusService:
         records = self.store.list_records()
         records_by_pane = {r.pane_id: r for r in records}
         report = self.synchronizer.sync_clients(records_by_pane, client_tty=client_tty, force=force)
+        self._refresh_badges_safe()
         self.logger.write("sync", "-", report.summary())
         return report
 
@@ -370,6 +459,8 @@ class StatusService:
             return rep.summary() if rep is not None else "noop"
         if event_name == "pane-exited":
             return self.gc_dead_panes(explicit_pane_id=pane_id or None).summary()
+        if event_name in ("window-linked", "window-unlinked", "window-layout-changed"):
+            return self.sync().summary()
         if event_name == "after-kill-pane":
             return self.gc_dead_panes().summary()
         return f"ignored({event_name})"
@@ -407,7 +498,7 @@ def handle_hook_fail_open(
     try:
         if not isinstance(payload, Mapping):
             raise ValueError("invalid hook payload")
-        event_name = str(payload.get("hookEventName", ""))
+        event_name = str(payload.get("hookEventName") or payload.get("hook_event_name") or "")
         response = adapter.hook_response(payload)
 
         source = os.environ if env is None else env
@@ -423,10 +514,18 @@ def handle_hook_fail_open(
             return response
 
         tmux, pane_id = TmuxClient.from_env(source)
+        resolved_pane = adapter.resolve_pane_id(tmux, pane_id, payload)
+        if not resolved_pane:
+            return response
         service = StatusService(tmux, logger=log, route_mode=route_mode)
-        service.process_event(pane_id, event)
+        service.process_event(resolved_pane, event)
     except Exception as exc:
         source = os.environ if env is None else env
-        suffix = " (not in tmux)" if not source.get("TMUX_PANE") else ""
-        log.write(event_name or "unknown", "-", f"error {type(exc).__name__}{suffix}")
+        if isinstance(exc, TmuxError):
+            detail = " ".join(str(exc).split())[:120]
+            pane_hint = source.get("TMUX_PANE", "-") or "-"
+            log.write(event_name or "unknown", "-", f"error TmuxError pane={pane_hint} ({detail})")
+        else:
+            suffix = " (not in tmux)" if not source.get("TMUX_PANE") else ""
+            log.write(event_name or "unknown", "-", f"error {type(exc).__name__}{suffix}")
     return response

@@ -14,12 +14,19 @@ _SRC = Path(__file__).resolve().parents[1] / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
+if __package__:
+    from ._notification_guard import isolate_notifications
+else:
+    from _notification_guard import isolate_notifications
+
 from tmux_ai_status.core.service import SafeLogger, StatusService
 from tmux_ai_status.core.state_store import TmuxPaneStateStore
 from tmux_ai_status.core.summarizer import (
+    SUMMARY_INPUT_HASH_OPTION,
     SUMMARY_RUN_OPTION,
     SummarizerConfig,
     build_summary_messages,
+    compute_summary_fingerprint,
     execute_summary_job,
     init_summarizer_config,
     load_summarizer_config,
@@ -27,6 +34,7 @@ from tmux_ai_status.core.summarizer import (
     sanitize_summary_title,
 )
 from tmux_ai_status.providers.antigravity import AntigravityProvider
+from tmux_ai_status.providers.claude import ClaudeProvider
 from tmux_ai_status.tmux.client import TmuxClient
 
 
@@ -126,11 +134,53 @@ class SummarizerUnitTests(unittest.TestCase):
             self.assertEqual(ev.summary_context["latest_input"], "是的，继续")
             self.assertIn("帮我重构多任务状态同步架构", ev.summary_context["history_inputs"])
 
+    def test_agy_strips_user_request_tags_and_promotes_latest_from_transcript(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tr = Path(td) / "transcript.jsonl"
+            tr.write_text(
+                "\n".join([
+                    json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>\n实现登录接口\n</USER_REQUEST>"}),
+                    json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>\n顺便给登录接口补单元测试\n</USER_REQUEST>"}),
+                ]),
+                encoding="utf-8",
+            )
+            provider = AntigravityProvider(check_legacy_fn=lambda: False, fetch_title_fn=lambda _cid: None)
+            # Even when payload omits lastUserInput, transcript's newest entry becomes latest_input
+            ev = provider.parse_hook({
+                "hookEventName": "PreInvocation",
+                "workspacePaths": ["/tmp/demo"],
+                "transcriptPath": str(tr),
+            })
+            self.assertEqual(ev.summary_context["latest_input"], "顺便给登录接口补单元测试")
+            self.assertEqual(ev.summary_context["history_inputs"], ["实现登录接口"])
+
+    def test_claude_provider_reads_transcript_history_for_second_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tr = Path(td) / "claude.jsonl"
+            tr.write_text(
+                "\n".join([
+                    json.dumps({"type": "user", "message": {"role": "user", "content": "排查鉴权失败问题"}}),
+                    json.dumps({"type": "assistant", "message": {"role": "assistant", "content": "已定位"}}),
+                    json.dumps({"type": "user", "message": {"role": "user", "content": "加上刷新令牌逻辑"}}),
+                ]),
+                encoding="utf-8",
+            )
+            provider = ClaudeProvider()
+            ev = provider.parse_hook({
+                "hook_event_name": "UserPromptSubmit",
+                "cwd": "/tmp/auth-svc",
+                "prompt": "加上刷新令牌逻辑",
+                "transcript_path": str(tr),
+            })
+            self.assertEqual(ev.summary_context["latest_input"], "加上刷新令牌逻辑")
+            self.assertEqual(ev.summary_context["history_inputs"], ["排查鉴权失败问题"])
+
 
 @unittest.skipUnless(shutil.which("tmux"), "tmux is required for isolated summarizer integration tests")
 class SummarizerTmuxIntegrationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmpdir = tempfile.TemporaryDirectory()
+        isolate_notifications(self, self.tmpdir.name)
         self.socket_path = str(Path(self.tmpdir.name) / "tmux.sock")
         self.cfg_path = Path(self.tmpdir.name) / "summarizer.json"
         self.log_path = Path(self.tmpdir.name) / "status.log"
@@ -235,6 +285,182 @@ class SummarizerTmuxIntegrationTests(unittest.TestCase):
         log_text = self.log_path.read_text(encoding="utf-8") if self.log_path.exists() else ""
         self.assertNotIn("sk-fake-key", log_text)
         self.assertNotIn("DeepSeek API自动总结", log_text)
+
+    def test_second_turn_resummarizes_with_context_after_done_and_after_background(self) -> None:
+        panes = self.tmux.list_all_panes()
+        pane = panes[0]
+        provider = AntigravityProvider(check_legacy_fn=lambda: False, fetch_title_fn=lambda _c: "Initial Title")
+        svc = StatusService(
+            self.tmux,
+            store=self.store,
+            logger=SafeLogger(self.log_path),
+            summarizer_config_path=self.cfg_path,
+        )
+
+        tr = Path(self.tmpdir.name) / "transcript.jsonl"
+        spawned_jobs = []
+
+        def capture_spawn(**kwargs):
+            job_file = Path(self.tmpdir.name) / f"turn-job-{len(spawned_jobs)}.json"
+            job_file.write_text(
+                json.dumps({
+                    "socket_path": kwargs["socket_path"],
+                    "window_id": kwargs["window_id"],
+                    "run_id": kwargs["run_id"],
+                    "input_hash": kwargs.get("input_hash", ""),
+                    "context": kwargs["context"],
+                    "config_path": str(kwargs["config_path"]),
+                }),
+                encoding="utf-8",
+            )
+            spawned_jobs.append(job_file)
+            return True
+
+        with patch("tmux_ai_status.core.service.spawn_async_summary_worker", side_effect=capture_spawn):
+            # Turn 1
+            tr.write_text(
+                json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>\n实现状态栏徽章\n</USER_REQUEST>"}) + "\n",
+                encoding="utf-8",
+            )
+            svc.handle_hook_payload(
+                "antigravity",
+                {
+                    "hookEventName": "PreInvocation",
+                    "transcriptPath": str(tr),
+                    "lastUserInput": "实现状态栏徽章",
+                },
+                pane.pane_id,
+                provider=provider,
+            )
+            self.assertEqual(len(spawned_jobs), 1)
+            res1 = execute_summary_job(
+                spawned_jobs[0],
+                urlopen_fn=lambda req, timeout=0: _FakeHTTPResponse(
+                    {"choices": [{"message": {"content": "状态栏徽章"}}]}
+                ),
+            )
+            self.assertEqual(res1, "状态栏徽章")
+            self.assertEqual(self.tmux.get_pane_context(pane.pane_id).window_name, "状态栏徽章")
+
+            # Stop with same input must NOT spawn a duplicate summary job
+            svc.handle_hook_payload(
+                "antigravity",
+                {
+                    "hookEventName": "Stop",
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": True,
+                    "transcriptPath": str(tr),
+                    "lastUserInput": "实现状态栏徽章",
+                },
+                pane.pane_id,
+                provider=provider,
+            )
+            self.assertEqual(len(spawned_jobs), 1)
+
+            # Turn 2 after Stop(done): must spawn with Turn 1 history + Turn 2 input and update title
+            tr.write_text(
+                "\n".join([
+                    json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>\n实现状态栏徽章\n</USER_REQUEST>"}),
+                    json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>\n增加多轮对话标题自动更新\n</USER_REQUEST>"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            svc.handle_hook_payload(
+                "antigravity",
+                {
+                    "hookEventName": "PreInvocation",
+                    "transcriptPath": str(tr),
+                    "lastUserInput": "增加多轮对话标题自动更新",
+                },
+                pane.pane_id,
+                provider=provider,
+            )
+            self.assertEqual(len(spawned_jobs), 2)
+
+            captured_prompt = {}
+
+            def fake_turn2_llm(req, timeout=0):
+                body = json.loads(req.data.decode("utf-8"))
+                captured_prompt["user"] = body["messages"][1]["content"]
+                return _FakeHTTPResponse({"choices": [{"message": {"content": "多轮标题更新"}}]})
+
+            res2 = execute_summary_job(spawned_jobs[1], urlopen_fn=fake_turn2_llm)
+            self.assertEqual(res2, "多轮标题更新")
+            self.assertIn("实现状态栏徽章", captured_prompt["user"])
+            self.assertIn("增加多轮对话标题自动更新", captured_prompt["user"])
+            self.assertIn("状态栏徽章", captured_prompt["user"])
+            self.assertEqual(self.tmux.get_pane_context(pane.pane_id).window_name, "多轮标题更新")
+
+            # Turn 2 ends with background task still running (fullyIdle=False -> same run_id on Turn 3!)
+            svc.handle_hook_payload(
+                "antigravity",
+                {
+                    "hookEventName": "Stop",
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": False,
+                    "transcriptPath": str(tr),
+                    "lastUserInput": "增加多轮对话标题自动更新",
+                },
+                pane.pane_id,
+                provider=provider,
+            )
+            self.assertEqual(len(spawned_jobs), 2)
+
+            # Turn 3 while still in STATE_BACKGROUND (same run_id, NEW input): MUST still re-summarize!
+            tr.write_text(
+                "\n".join([
+                    json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>\n实现状态栏徽章\n</USER_REQUEST>"}),
+                    json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>\n增加多轮对话标题自动更新\n</USER_REQUEST>"}),
+                    json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>\n排查语音播报延迟问题\n</USER_REQUEST>"}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            svc.handle_hook_payload(
+                "antigravity",
+                {
+                    "hookEventName": "PreInvocation",
+                    "transcriptPath": str(tr),
+                    "lastUserInput": "排查语音播报延迟问题",
+                },
+                pane.pane_id,
+                provider=provider,
+            )
+            self.assertEqual(len(spawned_jobs), 3)
+            res3 = execute_summary_job(
+                spawned_jobs[2],
+                urlopen_fn=lambda req, timeout=0: _FakeHTTPResponse(
+                    {"choices": [{"message": {"content": "排查播报延迟"}}]}
+                ),
+            )
+            self.assertEqual(res3, "排查播报延迟")
+            self.assertEqual(self.tmux.get_pane_context(pane.pane_id).window_name, "排查播报延迟")
+
+            # Privacy: only short hash is stored in tmux option, never raw prompt text
+            stored_hash = self.tmux.get_window_option(pane.window_id, SUMMARY_INPUT_HASH_OPTION)
+            self.assertEqual(stored_hash, compute_summary_fingerprint({"latest_input": "排查语音播报延迟问题"}))
+            self.assertNotIn("语音播报", stored_hash or "")
+
+            # Superseded older job must NOT overwrite newer turn's title
+            stale_job = Path(self.tmpdir.name) / "stale-job.json"
+            stale_job.write_text(
+                json.dumps({
+                    "socket_path": self.socket_path,
+                    "window_id": pane.window_id,
+                    "run_id": "run-old",
+                    "input_hash": "0000000000000000",
+                    "context": {"latest_input": "旧任务"},
+                    "config_path": str(self.cfg_path),
+                }),
+                encoding="utf-8",
+            )
+            res_stale = execute_summary_job(
+                stale_job,
+                urlopen_fn=lambda req, timeout=0: _FakeHTTPResponse(
+                    {"choices": [{"message": {"content": "旧任务标题"}}]}
+                ),
+            )
+            self.assertIsNone(res_stale)
+            self.assertEqual(self.tmux.get_pane_context(pane.pane_id).window_name, "排查播报延迟")
 
 
 if __name__ == "__main__":

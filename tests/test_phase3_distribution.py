@@ -84,9 +84,16 @@ class Phase3DistributionTests(unittest.TestCase):
     def test_tpm_entrypoint_and_install_uninstall_idempotency(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sock = str(Path(td) / "tmux.sock")
+            env = os.environ.copy()
+            env.update(HOME=td, TMUX_AI_STATUS_SOCKET=sock,
+                       TMUX_AI_STATUS_NOTIFIER_CONFIG=str(Path(td) / "no-notifier.json"),
+                       TMUX_AI_STATUS_LOG=str(Path(td) / "hooks.log"))
+            env.pop("TMUX", None)
+            env.pop("TMUX_PANE", None)
             try:
                 subprocess.run(
                     ["tmux", "-S", sock, "-f", "/dev/null", "new-session", "-d", "-s", "clean", "sleep 60"],
+                    env=env,
                     check=True,
                     capture_output=True,
                     timeout=5,
@@ -97,11 +104,6 @@ class Phase3DistributionTests(unittest.TestCase):
                 subprocess.run(["tmux", "-S", sock, "set-option", "-g", "allow-passthrough", "on"], check=True)
                 subprocess.run(["tmux", "-S", sock, "set-hook", "-g", "client-attached[0]", "display-message keep"], check=True)
                 subprocess.run(["tmux", "-S", sock, "set-option", "-g", "@ai-status-window-indicators", "on"], check=True)
-
-                env = os.environ.copy()
-                env["TMUX_AI_STATUS_SOCKET"] = sock
-                env.pop("TMUX", None)
-                env.pop("TMUX_PANE", None)
 
                 # Load TPM entrypoint twice (idempotent)
                 for _ in range(2):

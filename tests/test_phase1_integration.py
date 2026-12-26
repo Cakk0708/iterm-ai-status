@@ -15,7 +15,13 @@ _SRC = Path(__file__).resolve().parents[1] / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
+if __package__:
+    from ._notification_guard import isolate_notifications
+else:
+    from _notification_guard import isolate_notifications
+
 from tmux_ai_status.core.router import StatusRouter
+from tmux_ai_status.core.notifier import load_notifier_config
 from tmux_ai_status.core.service import SafeLogger, StatusService
 from tmux_ai_status.core.state_store import TmuxPaneStateStore
 from tmux_ai_status.models import STATE_DONE, STATE_WORKING, StatusEvent
@@ -86,6 +92,7 @@ class Phase1IntegrationTests(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmpdir = tempfile.TemporaryDirectory()
+        isolate_notifications(self, self.tmpdir.name)
         self.socket_path = str(Path(self.tmpdir.name) / "tmux.sock")
         self.lock_dir = Path(self.tmpdir.name) / "locks"
         self.log_path = Path(self.tmpdir.name) / "status.log"
@@ -140,6 +147,21 @@ class Phase1IntegrationTests(unittest.TestCase):
             logger=self.logger,
             summarizer_config_path=Path(self.tmpdir.name) / "no-summarizer.json",
         )
+
+    def test_synthetic_events_are_silent_in_service_and_tmux_hooks(self) -> None:
+        config = load_notifier_config()
+        self.assertEqual(config.config_path.parent, Path(self.tmpdir.name))
+        self.assertFalse(config.is_active)
+        key = "TMUX_AI_STATUS_NOTIFIER_CONFIG"
+        self.assertEqual(self._raw_tmux("show-environment", "-g", key).stdout.strip(),
+                         f"{key}={config.config_path}")
+        svc = self._service()
+        pane = self.panes["projA:win0"]
+        for state in ("waiting", "done", "error"):
+            record, report = svc.process_event(pane.pane_id, StatusEvent("codex", "codex", state, "Test"))
+            self.assertTrue(report.changed)
+            self.assertEqual(record.state, state)
+        self.assertNotIn("notify=", self.log_path.read_text(encoding="utf-8"))
 
     def test_t02_t03_t05_hidden_window_parallel_panes_and_session_isolation(self) -> None:
         client_a = self._attach("projA")

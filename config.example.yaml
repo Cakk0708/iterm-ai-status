@@ -1,0 +1,59 @@
+# tmux-ai-status 统一配置文件模板（零依赖 YAML，支持注释）
+# 使用方式：
+#   cp config.example.yaml config.yaml
+#   cp .env.example .env
+#   # 若已安装独立 provider bundle，运行一次软链即可全局生效：
+#   PYTHONPATH=src python3 -m tmux_ai_status.cli config link
+#
+# 注意：API Key 请放在 .env 中（已加入 .gitignore），不要写入本文件。
+
+notifier:
+  enabled: true
+  # 通知模式: silent | tone | sound | tts | tone+tts | sound+tts | custom
+  mode: tone
+  # 当前正在查看的窗口策略: inherit | silent | tone | sound | tts
+  foreground_mode: tone
+  # 电脑静音时自动跳过 TTS 与本地音频播报（不消耗火山 API 额度）
+  respect_system_mute: true
+  # 接管静音 tmux 原始响铃（卸载时自动恢复）
+  silence_bell: true
+  volume: 0.5
+  cooldown_seconds: 3.0
+  notify_states: [done, waiting, error]
+
+  # 按状态分别指定模式（未配置的状态沿用上面的 mode）
+  state_modes:
+    done: tone
+    waiting: tone
+    error: tts
+
+  # 轻量化“嘀”声预设: rise | double | fall | single | soft | crisp | triple
+  # 也支持自定义频段: "880:55,0:25,1175:80"
+  tones:
+    done: rise
+    waiting: double
+    error: fall
+
+  # macOS 系统提示音（仅 mode 包含 sound 时生效）
+  sounds:
+    done: Glass
+    waiting: Ping
+    error: Basso
+
+  # TTS 后端: say (macOS 原生) | volc (火山豆包 Seed-TTS 3.0)
+  tts_provider: say
+  voice: Tingting
+  rate: 210
+  volc_tts:
+    # API Key 与音色 ID 建议写在 .env 中 (VOLC_TTS_API_KEY / VOLC_TTS_VOICE_ID)
+    model_id: doubao-seed-tts-3.0
+    speed: 1.0
+    fallback_to_say: true
+
+summarizer:
+  enabled: false
+  provider: deepseek
+  model: deepseek-chat
+  # API Key 建议写在 .env 中 (DEEPSEEK_API_KEY)
+  max_chars: 8
+  timeout_seconds: 8.0

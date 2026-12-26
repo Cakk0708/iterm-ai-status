@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable, Iterator, List, Optional, Tuple
 
@@ -33,7 +34,7 @@ class TmuxPaneStateStore:
         return self.lock_dir / f"server-{digest}.lock"
 
     @contextlib.contextmanager
-    def _server_lock(self) -> Iterator[None]:
+    def server_lock(self) -> Iterator[None]:
         self.lock_dir.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(self.lock_dir, 0o700)
@@ -74,7 +75,7 @@ class TmuxPaneStateStore:
         self.tmux.set_pane_option(record.pane_id, OPTION_STATE, record.state)
 
     def clear_pane(self, pane_id: str) -> Optional[PaneRecord]:
-        with self._server_lock():
+        with self.server_lock():
             existing = self.get_pane(pane_id)
             self.tmux.unset_pane_option(pane_id, OPTION_RECORD)
             self.tmux.unset_pane_option(pane_id, OPTION_STATE)
@@ -86,7 +87,7 @@ class TmuxPaneStateStore:
         updater: Callable[[Optional[PaneRecord]], Tuple[PaneRecord, bool]],
     ) -> Tuple[PaneRecord, bool]:
         """Atomically read, transform, and persist a pane's state under the per-server lock."""
-        with self._server_lock():
+        with self.server_lock():
             current = self.get_pane(ctx.pane_id, expected_server=ctx.server_instance)
             updated, changed = updater(current)
             if current is None or updated != current:
@@ -94,10 +95,25 @@ class TmuxPaneStateStore:
             return updated, changed
 
     def list_records(self, session_filter: Optional[str] = None) -> List[PaneRecord]:
-        panes = self.tmux.list_all_panes(session_filter=session_filter)
-        records: List[PaneRecord] = []
-        for pane_ctx in panes:
-            rec = self.get_pane(pane_ctx.pane_id, expected_server=pane_ctx.server_instance)
-            if rec is not None:
-                records.append(rec)
+        """Read all records in one tmux call, projecting linked panes into each live session."""
+        fmt = "\t".join((
+            "#{pid}-#{start_time}", "#{session_id}", "#{session_name}", "#{window_id}",
+            "#{window_name}", "#{pane_id}", f"#{{{OPTION_RECORD}}}",
+        ))
+        target = ["-s", "-t", session_filter] if session_filter else ["-a"]
+        rows = self.tmux.run("list-panes", *target, "-F", fmt).stdout
+        records = []
+        seen = set()
+        for row in rows.split("\n"):
+            fields = row.split("\t", 6)
+            if len(fields) != 7:
+                continue
+            server, sid, name, wid, window, pane, raw = fields
+            if not raw or (sid, pane) in seen:
+                continue
+            rec = self._parse_record(raw, expected_server=server)
+            if rec and rec.pane_id == pane:
+                seen.add((sid, pane))
+                records.append(replace(rec, session_id=sid, session_name=name,
+                                       window_id=wid, window_name=window))
         return records

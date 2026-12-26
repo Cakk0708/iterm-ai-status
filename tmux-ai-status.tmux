@@ -57,3 +57,12 @@ if [ "${INDICATORS_OPT}" = "on" ]; then
       python3 -m tmux_ai_status.cli indicators enable --socket "${SOCKET_PATH}" >/dev/null 2>&1 || true
   fi
 fi
+
+for option in session-title pane-titles; do
+  if [ "$(get_tmux_option "@ai-status-${option}" 'off')" = "on" ]; then
+    command_name="titles"
+    if [ "${option}" = "pane-titles" ]; then command_name="pane-titles"; fi
+    PYTHONPATH="${SRC_DIR}${PYTHONPATH:+:${PYTHONPATH}}" \
+      python3 -m tmux_ai_status.cli "${command_name}" enable --socket "${SOCKET_PATH}" >/dev/null 2>&1 || true
+  fi
+done

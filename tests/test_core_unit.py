@@ -10,6 +10,7 @@ _SRC = Path(__file__).resolve().parents[1] / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
+from tmux_ai_status.core.aggregator import aggregate_window, render_window_badge
 from tmux_ai_status.core.router import StatusRouter
 from tmux_ai_status.core.state_machine import apply_event
 from tmux_ai_status.core.service import SafeLogger, StatusService, handle_hook_fail_open
@@ -119,6 +120,44 @@ class StateMachineTests(unittest.TestCase):
         self.assertEqual(rec6.run_id, "run-3")
         self.assertFalse(rec6.unread)
         self.assertEqual(rec6.sequence, 4)
+
+    def test_question_waiting_transitions_badge_and_preserves_run_id(self) -> None:
+        ctx = _ctx()
+        seq_ids = iter(["run-a", "run-b"])
+        next_run = lambda: next(seq_ids)
+        fixed_now = lambda: "2026-12-26T16:00:00+08:00"
+
+        ev_work = StatusEvent(provider="antigravity", app="agy", state=STATE_WORKING, event_name="PreInvocation")
+        rec1, emit1 = apply_event(None, ev_work, ctx, now_fn=fixed_now, run_id_fn=next_run)
+        self.assertTrue(emit1)
+        self.assertEqual(rec1.run_id, "run-a")
+        self.assertEqual(render_window_badge(aggregate_window("$1", "@2", "agy", [rec1])), "[…]")
+
+        # Agent asks user a question -> waiting ([?]), unread=True, keeps run-a
+        ev_ask = StatusEvent(
+            provider="antigravity", app="agy", state=STATE_WAITING, event_name="PreToolUse", reason="ASK_QUESTION"
+        )
+        rec2, emit2 = apply_event(rec1, ev_ask, ctx, now_fn=fixed_now, run_id_fn=next_run)
+        self.assertTrue(emit2)
+        self.assertEqual(rec2.state, STATE_WAITING)
+        self.assertEqual(rec2.run_id, "run-a")
+        self.assertTrue(rec2.unread)
+        self.assertEqual(render_window_badge(aggregate_window("$1", "@2", "agy", [rec2])), "[?]")
+
+        # User answers -> PostToolUse transitions back to working ([…]), keeps run-a, unread=False
+        ev_post = StatusEvent(provider="antigravity", app="agy", state=STATE_WORKING, event_name="PostToolUse")
+        rec3, emit3 = apply_event(rec2, ev_post, ctx, now_fn=fixed_now, run_id_fn=next_run)
+        self.assertTrue(emit3)
+        self.assertEqual(rec3.state, STATE_WORKING)
+        self.assertEqual(rec3.run_id, "run-a")
+        self.assertFalse(rec3.unread)
+        self.assertEqual(render_window_badge(aggregate_window("$1", "@2", "agy", [rec3])), "[…]")
+
+        # Follow-up PreInvocation in same active turn is deduplicated without minting run-b
+        rec4, emit4 = apply_event(rec3, ev_work, ctx, now_fn=fixed_now, run_id_fn=next_run)
+        self.assertFalse(emit4)
+        self.assertEqual(rec4.run_id, "run-a")
+        self.assertEqual(rec4.sequence, rec3.sequence)
 
     def test_server_restart_discards_stale_record(self) -> None:
         old_ctx = _ctx(server_instance="100-1000")
@@ -278,6 +317,45 @@ class ProviderAndPrivacyTests(unittest.TestCase):
         provider = AntigravityProvider(check_legacy_fn=lambda: False)
         self.assertEqual(provider.parse_hook({"hookEventName": "SessionStart"}).state, STATE_IDLE)
         self.assertEqual(provider.parse_hook({"hookEventName": "PreInvocation"}).state, STATE_WORKING)
+        ev_ask = provider.parse_hook({
+            "hookEventName": "PreToolUse",
+            "toolCall": {"id": "toolu_01", "name": "ask_question", "args": {"questions": []}},
+        })
+        self.assertIsNotNone(ev_ask)
+        self.assertEqual(ev_ask.state, STATE_WAITING)
+        self.assertEqual(ev_ask.reason, "ASK_QUESTION")
+        self.assertEqual(provider.hook_response({"hookEventName": "PreToolUse"}), {})
+
+        ev_answered = provider.parse_hook({
+            "hookEventName": "PostToolUse",
+            "toolCall": {"id": "toolu_01", "name": "ask_question", "args": {"questions": []}},
+        })
+        self.assertIsNotNone(ev_answered)
+        self.assertEqual(ev_answered.state, STATE_WORKING)
+        self.assertEqual(provider.hook_response({"hookEventName": "PostToolUse"}), {})
+
+        # Non-question tools must never falsely trigger WAITING on PreToolUse
+        self.assertIsNone(
+            provider.parse_hook({
+                "hookEventName": "PreToolUse",
+                "toolCall": {"id": "toolu_02", "name": "run_command", "args": {}},
+            })
+        )
+        self.assertIsNone(
+            provider.parse_hook({
+                "hookEventName": "PostToolUse",
+                "toolCall": {"id": "toolu_02", "name": "run_command", "args": {}},
+            })
+        )
+        # Subagent tool calls must also be ignored
+        self.assertIsNone(
+            provider.parse_hook({
+                "hookEventName": "PreToolUse",
+                "rootConversationId": "root",
+                "conversationId": "sub",
+                "toolCall": {"id": "toolu_03", "name": "ask_question", "args": {}},
+            })
+        )
         self.assertEqual(
             provider.parse_hook({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True}).state,
             STATE_DONE,

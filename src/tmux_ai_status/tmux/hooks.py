@@ -22,8 +22,11 @@ MANAGED_HOOK_EVENTS = (
     "pane-exited",
     "pane-died",
     "after-kill-pane",
+    "window-linked",
+    "window-unlinked",
+    "window-layout-changed",
 )
-WINDOW_SCOPED_HOOKS = frozenset({"pane-exited", "pane-died"})
+WINDOW_SCOPED_HOOKS = frozenset({"pane-exited", "pane-died", "window-layout-changed"})
 
 
 def _default_src_dir() -> Path:

@@ -2,9 +2,20 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from typing import Any, Dict, Mapping, Optional
 
 from tmux_ai_status.models import StatusEvent
+
+
+@dataclass(frozen=True)
+class ProviderCapabilities:
+    waiting: bool = False
+    permission_request: bool = False
+    background: bool = False
+    interrupt: bool = False
+    error: bool = False
+    session_end: bool = False
 
 
 class ProviderAdapter(ABC):
@@ -15,6 +26,7 @@ class ProviderAdapter(ABC):
 
     name: str
     app: str
+    capabilities = ProviderCapabilities()
 
     @abstractmethod
     def parse_hook(self, payload: Mapping[str, Any]) -> Optional[StatusEvent]:
@@ -27,6 +39,20 @@ class ProviderAdapter(ABC):
     def should_skip_delivery(self) -> Optional[str]:
         """Optional guard returning a skip reason (e.g., active legacy hook)."""
         return None
+
+    def resolve_pane_id(
+        self,
+        tmux: Any,
+        default_pane_id: str,
+        payload: Mapping[str, Any],
+    ) -> Optional[str]:
+        """Resolve the target tmux pane_id for this hook invocation.
+
+        Defaults to ``default_pane_id`` (from ``$TMUX_PANE``). Providers whose
+        hooks execute inside a shared background daemon can override this to
+        map ``session_id`` to the actual live tmux pane.
+        """
+        return default_pane_id
 
 
 _REGISTRY: Dict[str, ProviderAdapter] = {}

@@ -10,6 +10,7 @@ Design constraints:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -23,6 +24,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
+from tmux_ai_status.core.config import (
+    load_config_file,
+    load_effective_env,
+    load_unified_section,
+)
 from tmux_ai_status.tmux.client import TmuxClient, TmuxError
 from tmux_ai_status.tmux.status_line import (
     AUTO_NAME_OPTION,
@@ -36,6 +42,7 @@ DEFAULT_MODEL = "deepseek-chat"
 DEFAULT_MAX_CHARS = 8
 DEFAULT_TIMEOUT_SECONDS = 8.0
 SUMMARY_RUN_OPTION = "@ai_summary_run_id"
+SUMMARY_INPUT_HASH_OPTION = "@ai_summary_input_hash"
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _STRIP_PUNCT_RE = re.compile(r"[\"'`“”‘’「」『』《》【】\[\]()（）{}#<>:：;；,.，。!！?？\n\r\t]+")
@@ -85,15 +92,37 @@ def load_summarizer_config(
     config_path: Optional[Path] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> SummarizerConfig:
-    path = resolve_config_path(config_path, env=env)
-    source = os.environ if env is None else env
-    if not path.exists():
-        return SummarizerConfig(enabled=False, config_path=path)
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return SummarizerConfig(enabled=False, config_path=path)
-    if not isinstance(raw, dict):
+    raw_env = os.environ if env is None else env
+    explicit_override = config_path is not None or bool(
+        raw_env.get("TMUX_AI_STATUS_SUMMARIZER_CONFIG", "").strip()
+    )
+
+    if explicit_override:
+        path = resolve_config_path(config_path, env=raw_env)
+        source, _ = load_effective_env(
+            env=raw_env,
+            config_path=path,
+            include_defaults=(env is None and not raw_env.get("TMUX_AI_STATUS_SUMMARIZER_CONFIG")),
+        )
+        if not path.exists():
+            return SummarizerConfig(enabled=False, config_path=path)
+        raw = load_config_file(path)
+        if isinstance(raw.get("summarizer"), dict):
+            raw = raw["summarizer"]
+    else:
+        sec, unified_path = load_unified_section("summarizer", env=raw_env)
+        if sec is not None and unified_path is not None:
+            path = unified_path
+            raw = sec
+            source, _ = load_effective_env(env=raw_env, config_path=unified_path, include_defaults=True)
+        else:
+            path = DEFAULT_CONFIG_PATH
+            source, _ = load_effective_env(env=raw_env, config_path=path, include_defaults=True)
+            if not path.exists():
+                return SummarizerConfig(enabled=False, config_path=path)
+            raw = load_config_file(path)
+
+    if not isinstance(raw, dict) or not raw:
         return SummarizerConfig(enabled=False, config_path=path)
 
     api_key = str(raw.get("api_key") or "").strip()
@@ -179,6 +208,27 @@ def sanitize_summary_title(raw: Optional[str], *, max_chars: int = DEFAULT_MAX_C
     return text or None
 
 
+def compute_summary_fingerprint(context: Mapping[str, Any]) -> str:
+    """Return a privacy-safe short SHA-256 fingerprint of the latest user input in ``context``."""
+    seed = str(context.get("latest_input") or "").strip()
+    if not seed:
+        history = context.get("history_inputs")
+        if isinstance(history, list):
+            for item in reversed(history):
+                candidate = str(item or "").strip()
+                if candidate:
+                    seed = candidate
+                    break
+    if not seed:
+        seed = str(context.get("conversation_title") or "").strip()
+    if not seed:
+        return ""
+    normalized = re.sub(r"\s+", " ", seed).strip()
+    if not normalized:
+        return ""
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
+
+
 def build_summary_messages(context: Mapping[str, Any], *, max_chars: int = DEFAULT_MAX_CHARS) -> List[Dict[str, str]]:
     system_prompt = (
         "你是终端 tmux 窗口命名助手。请结合项目名、历史上下文和最新用户输入，"
@@ -187,7 +237,8 @@ def build_summary_messages(context: Mapping[str, Any], *, max_chars: int = DEFAU
         f"1. 长度严格不超过 {max_chars} 个字符（中文优先，如“状态栏去反显”“接入DS总结”“多店组织改造”）。\n"
         "2. 只输出最终窗口名本身，不要引号、标点、空格、序号或任何解释。\n"
         "3. 必须体现具体改造/排查目标，禁止输出“继续”“好的”“收到”“确认”等无意义词。\n"
-        "4. 若最新输入仅为确认/继续类回复，请依据历史上下文或当前窗口名保留原任务目标。"
+        "4. 若最新输入提出了新的需求、子任务、排查目标或主题变化，请以最新输入为主并结合必要历史上下文，生成反映最新任务的新窗口名，不要机械沿用旧窗口名或初始对话标题。\n"
+        "5. 仅当最新输入为单纯确认/继续/简短追问且未改变任务目标时，才依据历史上下文或当前窗口名保留原任务目标。"
     )
 
     lines: List[str] = []
@@ -199,11 +250,11 @@ def build_summary_messages(context: Mapping[str, Any], *, max_chars: int = DEFAU
         lines.append(f"当前窗口名: {cur_win[:40]}")
     conv_title = str(context.get("conversation_title") or "").strip()
     if conv_title:
-        lines.append(f"对话标题: {conv_title[:100]}")
+        lines.append(f"初始对话标题: {conv_title[:100]}")
     history = context.get("history_inputs") or []
     if isinstance(history, list) and history:
         lines.append("历史上下文:")
-        for item in history[:3]:
+        for item in history[:4]:
             s = str(item).strip()
             if s:
                 lines.append(f"- {s[:180]}")
@@ -231,7 +282,7 @@ def request_llm_summary(
     payload = {
         "model": config.model,
         "messages": messages,
-        "max_tokens": 24,
+        "max_tokens": 32,
         "temperature": 0.2,
         "stream": False,
     }
@@ -269,6 +320,7 @@ def spawn_async_summary_worker(
     window_id: str,
     run_id: str,
     context: Mapping[str, Any],
+    input_hash: str = "",
     config_path: Optional[Path] = None,
     work_dir: Optional[Path] = None,
 ) -> bool:
@@ -288,6 +340,7 @@ def spawn_async_summary_worker(
         "socket_path": socket_path,
         "window_id": window_id,
         "run_id": run_id,
+        "input_hash": input_hash,
         "context": dict(context),
         "config_path": str(config_path) if config_path is not None else None,
     }
@@ -346,6 +399,7 @@ def execute_summary_job(
         socket_path = str(job["socket_path"])
         window_id = str(job["window_id"])
         run_id = str(job.get("run_id") or "")
+        input_hash = str(job.get("input_hash") or "")
         context = job.get("context") or {}
         cfg_path_raw = job.get("config_path")
         cfg_path = Path(cfg_path_raw) if cfg_path_raw else None
@@ -377,7 +431,7 @@ def execute_summary_job(
     if not title:
         return None
 
-    # Re-check manual rename right before applying (in case user renamed during HTTP call).
+    # Re-check manual rename and newer-turn superseding right before applying.
     latest_name = None
     for _, _, wid, wname in tmux.list_all_windows():
         if wid == window_id:
@@ -385,10 +439,16 @@ def execute_summary_job(
             break
     if latest_name is None or not can_auto_rename_window(tmux, window_id, latest_name):
         return None
+    if input_hash:
+        latest_hash = tmux.get_window_option(window_id, SUMMARY_INPUT_HASH_OPTION)
+        if latest_hash and latest_hash != input_hash:
+            return None
 
     if latest_name != title:
         tmux.rename_window(window_id, title)
     tmux.set_window_option(window_id, AUTO_NAME_OPTION, title)
     if run_id:
         tmux.set_window_option(window_id, SUMMARY_RUN_OPTION, run_id)
+    if input_hash:
+        tmux.set_window_option(window_id, SUMMARY_INPUT_HASH_OPTION, input_hash)
     return title

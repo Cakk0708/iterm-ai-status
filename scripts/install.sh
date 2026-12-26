@@ -8,7 +8,7 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 SRC_DIR="${ROOT_DIR}/src"
 
 PROVIDER=""
-ENABLE_INDICATORS=0
+DISPLAY_ARGS=()
 INSTALL_HOOKS=1
 SOCKET_ARG=()
 
@@ -17,8 +17,10 @@ usage() {
 Usage: scripts/install.sh [options]
 
 Options:
-  --provider <name>   Install native AI provider plugin (supported: antigravity)
+  --provider <name>   Install native AI provider (supported: antigravity, codex, claude, all)
   --indicators        Enable optional tmux window status indicators (@ai_window_status)
+  --session-title     Add aggregate status to terminal titles
+  --pane-titles       Show provider and status in pane borders
   --no-hooks          Skip installing managed tmux lifecycle hooks (index 98)
   --socket <path>     Target explicit tmux server socket path
   -h, --help          Show this help message
@@ -31,8 +33,8 @@ while [ $# -gt 0 ]; do
       PROVIDER="${2:-}"
       shift 2
       ;;
-    --indicators)
-      ENABLE_INDICATORS=1
+    --indicators|--session-title|--pane-titles)
+      DISPLAY_ARGS+=("$1")
       shift
       ;;
     --no-hooks)
@@ -69,39 +71,20 @@ run_cli() {
   PYTHONPATH="${SRC_DIR}${PYTHONPATH:+:${PYTHONPATH}}" python3 -m tmux_ai_status.cli "$@"
 }
 
-if [ "${INSTALL_HOOKS}" -eq 1 ]; then
-  if [ ${#SOCKET_ARG[@]} -gt 0 ] || [ -n "${TMUX:-}" ]; then
-    run_cli hooks install ${SOCKET_ARG[@]+"${SOCKET_ARG[@]}"}
-  else
-    echo "Info: not inside tmux and no --socket given; skipping live tmux hook registration."
-  fi
+if [ "${INSTALL_HOOKS}" -eq 1 ] && { [ ${#SOCKET_ARG[@]} -gt 0 ] || [ -n "${TMUX:-}" ]; }; then
+  run_cli hooks install ${SOCKET_ARG[@]+"${SOCKET_ARG[@]}"}
 fi
 
-if [ "${ENABLE_INDICATORS}" -eq 1 ]; then
+if [ ${#DISPLAY_ARGS[@]} -gt 0 ]; then
   if [ ${#SOCKET_ARG[@]} -gt 0 ] || [ -n "${TMUX:-}" ]; then
-    run_cli indicators enable ${SOCKET_ARG[@]+"${SOCKET_ARG[@]}"}
+    run_cli install --no-hooks "${DISPLAY_ARGS[@]}" ${SOCKET_ARG[@]+"${SOCKET_ARG[@]}"}
   else
-    echo "Info: not inside tmux and no --socket given; skipping live window indicator enable."
+    echo "Info: not inside tmux and no --socket given; skipping live display setup."
   fi
 fi
 
 if [ -n "${PROVIDER}" ]; then
-  case "${PROVIDER}" in
-    antigravity|agy)
-      if ! command -v agy >/dev/null 2>&1; then
-        echo "Error: agy CLI not found on PATH." >&2
-        exit 1
-      fi
-      BUNDLE_DIR="${ROOT_DIR}/dist/tmux-ai-status-antigravity"
-      python3 "${ROOT_DIR}/scripts/build_provider_bundle.py" --output "${BUNDLE_DIR}"
-      agy plugin validate --strict "${BUNDLE_DIR}"
-      agy plugin install "${BUNDLE_DIR}"
-      ;;
-    *)
-      echo "Error: unsupported provider '${PROVIDER}'. Supported: antigravity" >&2
-      exit 1
-      ;;
-  esac
+  run_cli install --provider "${PROVIDER}" --no-hooks
 fi
 
 run_cli doctor || true

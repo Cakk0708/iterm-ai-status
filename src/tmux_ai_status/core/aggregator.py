@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Union
 
 from tmux_ai_status.models import (
     PaneRecord,
@@ -23,6 +23,7 @@ _PRIORITY_KEYS = {
     "error": 50,
     "done_unread": 40,
     "working": 30,
+    "background": 25,
     "done_read": 20,
     "idle": 10,
     "unknown": 5,
@@ -34,11 +35,11 @@ def effective_bucket(record: PaneRecord) -> str:
     if record.state == STATE_WAITING:
         return "waiting"
     if record.state == STATE_ERROR:
-        return "error"
+        return "error" if record.unread else "idle"
     if record.state == STATE_DONE:
         return "done_unread" if record.unread else "done_read"
     if record.state in (STATE_WORKING, STATE_BACKGROUND):
-        return "working"
+        return record.state
     if record.state == STATE_IDLE:
         return "idle"
     if record.state == STATE_UNKNOWN:
@@ -72,6 +73,7 @@ class WindowSummary:
     error: int = 0
     unread_done: int = 0
     working: int = 0
+    background: int = 0
     idle: int = 0
     unknown: int = 0
     records: List[PaneRecord] = field(default_factory=list)
@@ -91,6 +93,7 @@ class WindowSummary:
                 "error": self.error,
                 "unread_done": self.unread_done,
                 "working": self.working,
+                "background": self.background,
                 "idle": self.idle,
                 "unknown": self.unknown,
                 "total": self.total_panes,
@@ -108,6 +111,7 @@ class SessionSummary:
     error: int = 0
     unread_done: int = 0
     working: int = 0
+    background: int = 0
     idle: int = 0
     unknown: int = 0
     windows: List[WindowSummary] = field(default_factory=list)
@@ -122,6 +126,7 @@ class SessionSummary:
                 "error": self.error,
                 "unread_done": self.unread_done,
                 "working": self.working,
+                "background": self.background,
                 "idle": self.idle,
                 "unknown": self.unknown,
                 "windows": len(self.windows),
@@ -154,6 +159,8 @@ def aggregate_window(
             summary.unread_done += 1
         elif bucket == "working":
             summary.working += 1
+        elif bucket == "background":
+            summary.background += 1
         elif bucket in ("idle", "done_read"):
             summary.idle += 1
         elif bucket == "unknown":
@@ -193,6 +200,7 @@ def aggregate_sessions(records: Iterable[PaneRecord]) -> List[SessionSummary]:
             error=sum(w.error for w in win_summaries),
             unread_done=sum(w.unread_done for w in win_summaries),
             working=sum(w.working for w in win_summaries),
+            background=sum(w.background for w in win_summaries),
             idle=sum(w.idle for w in win_summaries),
             unknown=sum(w.unknown for w in win_summaries),
             windows=win_summaries,
@@ -201,23 +209,57 @@ def aggregate_sessions(records: Iterable[PaneRecord]) -> List[SessionSummary]:
     return summaries
 
 
-def render_window_badge(summary: Optional[WindowSummary], *, ascii_only: bool = False) -> str:
-    """Render a compact, theme-safe text status badge for a tmux window.
+TITLE_MODES = ("compact", "detailed", "progress", "native")
+_FIELDS = ("waiting", "error", "unread_done", "working", "background", "unknown")
+_ICONS = ("?", "✗", "✓", "…", "↻", "~")
+_ASCII = ("?", "!", "v", "*", "+", "~")
+_LABELS = ("等待", "失败", "完成", "运行", "后台", "未知")
 
-    Uses single-width non-emoji symbols by default so they align cleanly with
-    any tmux color scheme and never clash with the status bar background.
-    Returns an empty string when no panes require attention (idle / acknowledged).
-    """
-    if summary is None or summary.total_panes == 0:
+
+def _render_badge(
+    summary: Optional[Union[WindowSummary, SessionSummary]],
+    *,
+    session: bool,
+    mode: str,
+    ascii_only: bool,
+    show_background: bool,
+) -> str:
+    if summary is None or mode == "native":
         return ""
-    icons = (
-        {"waiting": "?", "error": "!", "unread_done": "v", "working": "*"}
-        if ascii_only
-        else {"waiting": "?", "error": "✗", "unread_done": "✓", "working": "…"}
-    )
-    parts: List[str] = []
-    for key in ("waiting", "error", "unread_done", "working"):
-        count = getattr(summary, key)
-        if count > 0:
-            parts.append(icons[key] if count == 1 else f"{icons[key]}{count}")
-    return f"[{''.join(parts)}]" if parts else ""
+    counts = {key: getattr(summary, key) for key in _FIELDS}
+    if not show_background:
+        counts["working"] += counts["background"]
+        counts["background"] = 0
+    total = sum(counts.values())
+    if not total:
+        return ""
+    icons = _ASCII if ascii_only else (_LABELS if mode == "detailed" else _ICONS)
+    parts = []
+    for key, icon in zip(_FIELDS, icons):
+        count = counts[key]
+        if not count:
+            continue
+        if mode == "progress" and key == "unread_done":
+            continue
+        numbered = count > 1 or (session and (total > 1 or mode == "detailed"))
+        parts.append(f"{icon}{count}" if numbered else icon)
+    if mode == "progress":
+        parts.insert(0, f"{summary.unread_done}/{total}")
+    separator = " " if session else ""
+    return f"[{separator.join(parts)}]"
+
+
+def render_window_badge(
+    summary: Optional[WindowSummary], *, ascii_only: bool = False, show_background: bool = True
+) -> str:
+    return _render_badge(summary, session=False, mode="compact",
+                         ascii_only=ascii_only, show_background=show_background)
+
+
+def render_session_badge(
+    summary: Optional[SessionSummary], *, mode: str = "compact",
+    ascii_only: bool = False, show_background: bool = True
+) -> str:
+    """Count only visible tasks. Progress is unread completions / visible tasks."""
+    return _render_badge(summary, session=True, mode=mode,
+                         ascii_only=ascii_only, show_background=show_background)

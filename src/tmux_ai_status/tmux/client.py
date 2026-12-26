@@ -5,9 +5,26 @@ import os
 import re
 import shutil
 import subprocess
+from dataclasses import dataclass
 from typing import List, Mapping, Optional, Tuple
 
 from tmux_ai_status.models import ClientInfo, PaneContext
+
+PROVIDER_SESSION_OPTION = "@ai_provider_session_id"
+
+
+@dataclass(frozen=True)
+class PaneRuntimeInfo:
+    """Lightweight live pane metadata used for daemon-hosted provider pane resolution."""
+
+    pane_id: str
+    session_id: str
+    window_id: str
+    window_active: bool
+    pane_active: bool
+    current_command: str
+    current_path: str
+    provider_session_id: str = ""
 
 PANE_ID_RE = re.compile(r"^%[0-9]+$")
 WINDOW_ID_RE = re.compile(r"^@[0-9]+$")
@@ -31,6 +48,24 @@ def parse_tmux_env(env: Optional[Mapping[str, str]] = None) -> Tuple[str, str]:
     return socket, pane
 
 
+_FALLBACK_TMUX_PATHS = (
+    "/opt/homebrew/bin/tmux",
+    "/usr/local/bin/tmux",
+    "/usr/bin/tmux",
+    "/bin/tmux",
+)
+
+
+def _find_tmux_binary() -> Optional[str]:
+    found = shutil.which("tmux")
+    if found:
+        return found
+    for candidate in _FALLBACK_TMUX_PATHS:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
 class TmuxClient:
     """Thin, explicit wrapper around a specific tmux server socket."""
 
@@ -38,7 +73,7 @@ class TmuxClient:
         if not socket_path or not socket_path.startswith("/"):
             raise TmuxError("invalid tmux socket path")
         self.socket_path = socket_path
-        self.tmux_bin = tmux_bin or shutil.which("tmux")
+        self.tmux_bin = tmux_bin or _find_tmux_binary()
         if not self.tmux_bin:
             raise TmuxError("tmux binary not found on PATH")
         self.timeout = timeout
@@ -49,7 +84,9 @@ class TmuxClient:
         return cls(socket_path), pane_id
 
     def run(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-        cmd = [self.tmux_bin, "-S", self.socket_path, *args]
+        # Hook processes may inherit a minimal locale. Preserve Unicode when
+        # reading back window names, cached badges and user-supplied formats.
+        cmd = [self.tmux_bin, "-u", "-S", self.socket_path, *args]
         try:
             return subprocess.run(
                 cmd,
@@ -300,6 +337,40 @@ class TmuxClient:
             if len(parts) == 4:
                 rows.append((parts[0], parts[1], parts[2], parts[3]))
         return rows
+
+    def list_pane_details(self) -> List[PaneRuntimeInfo]:
+        """Return live pane runtime metadata across all sessions in a single tmux call."""
+        fmt = "\t".join([
+            "#{pane_id}",
+            "#{session_id}",
+            "#{window_id}",
+            "#{window_active}",
+            "#{pane_active}",
+            "#{pane_current_command}",
+            "#{pane_current_path}",
+            f"#{{{PROVIDER_SESSION_OPTION}}}",
+        ])
+        out = self.run("list-panes", "-a", "-F", fmt, check=False).stdout
+        infos: List[PaneRuntimeInfo] = []
+        for line in out.splitlines():
+            parts = line.split("\t")
+            if len(parts) < 7:
+                continue
+            p_id, s_id, w_id, w_act, p_act, cmd, path = parts[:7]
+            prov_sid = parts[7] if len(parts) > 7 else ""
+            if not PANE_ID_RE.fullmatch(p_id):
+                continue
+            infos.append(PaneRuntimeInfo(
+                pane_id=p_id,
+                session_id=s_id,
+                window_id=w_id,
+                window_active=(w_act == "1"),
+                pane_active=(p_act == "1"),
+                current_command=cmd,
+                current_path=path,
+                provider_session_id=prov_sid,
+            ))
+        return infos
 
     def set_global_hook(self, hook_name: str, command: str, *, window_scope: bool = False) -> None:
         flag = "-gw" if window_scope else "-g"

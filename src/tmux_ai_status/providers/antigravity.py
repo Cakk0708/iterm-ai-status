@@ -19,13 +19,15 @@ from tmux_ai_status.models import (
     STATE_DONE,
     STATE_ERROR,
     STATE_IDLE,
+    STATE_WAITING,
     STATE_WORKING,
     StatusEvent,
 )
-from tmux_ai_status.providers.base import ProviderAdapter, register_provider
+from tmux_ai_status.providers.base import ProviderAdapter, ProviderCapabilities, register_provider
 
 LEGACY_GROUP = "iterm2-tmux-status"
 EVENTS = ("SessionStart", "PreInvocation", "Stop")
+INTERACTIVE_WAIT_TOOLS = frozenset({"ask_question"})
 CONFIG_DIR = Path.home() / ".gemini" / "config"
 LEGACY_FILE = CONFIG_DIR / "hooks.json"
 LEGACY_SCRIPT = CONFIG_DIR / "agy-iterm-status.py"
@@ -123,6 +125,19 @@ def sanitize_reason(raw: Any) -> Optional[str]:
     return None
 
 
+def _extract_tool_name(payload: Mapping[str, Any]) -> str:
+    tool_call = payload.get("toolCall") or payload.get("tool_call")
+    if isinstance(tool_call, Mapping):
+        name = tool_call.get("name")
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+    for key in ("toolName", "tool_name"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
 def fetch_conversation_label(
     conversation_id: str,
     *,
@@ -172,7 +187,21 @@ def fetch_conversation_label(
     return None
 
 
-def _read_recent_user_inputs(transcript_path: Any, *, max_items: int = 3) -> list[str]:
+_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+
+
+def _clean_user_input(raw: str) -> str:
+    text = raw.strip()
+    match = _USER_REQUEST_RE.search(text)
+    if match:
+        text = match.group(1).strip()
+    else:
+        text = re.sub(r"^<USER_REQUEST>\s*", "", text)
+        text = re.sub(r"\s*</USER_REQUEST>.*$", "", text, flags=re.DOTALL).strip()
+    return text
+
+
+def _read_recent_user_inputs(transcript_path: Any, *, max_items: int = 4) -> list[str]:
     """Read bounded first + latest USER_INPUT entries from AGY transcript.jsonl (fail-open)."""
     if not transcript_path or not isinstance(transcript_path, str):
         return []
@@ -204,8 +233,10 @@ def _read_recent_user_inputs(transcript_path: Any, *, max_items: int = 3) -> lis
         if not isinstance(obj, dict) or obj.get("type") != "USER_INPUT":
             continue
         content = obj.get("content")
-        if isinstance(content, str) and content.strip():
-            found.append(content.strip()[:200])
+        if isinstance(content, str):
+            cleaned = _clean_user_input(content)
+            if cleaned:
+                found.append(cleaned[:200])
 
     if not found:
         return []
@@ -240,12 +271,17 @@ def _extract_summary_context(
     latest = ""
     for key in ("lastUserInput", "prompt"):
         val = payload.get(key)
-        if isinstance(val, str) and val.strip():
-            latest = val.strip()[:240]
-            break
+        if isinstance(val, str):
+            cleaned = _clean_user_input(val)
+            if cleaned:
+                latest = cleaned[:240]
+                break
 
-    history = _read_recent_user_inputs(payload.get("transcriptPath"), max_items=3)
-    if latest and history and history[-1].startswith(latest[:40]):
+    history = _read_recent_user_inputs(payload.get("transcriptPath"), max_items=4)
+    if not latest and history:
+        latest = history[-1][:240]
+        history = history[:-1]
+    elif latest and history and history[-1].startswith(latest[:40]):
         history = history[:-1]
     if history:
         ctx["history_inputs"] = history
@@ -283,6 +319,7 @@ class AntigravityProvider(ProviderAdapter):
 
     name = "antigravity"
     app = "agy"
+    capabilities = ProviderCapabilities(waiting=True, background=True, interrupt=True, error=True)
 
     def __init__(self, check_legacy_fn=None, fetch_title_fn=fetch_conversation_label):
         self._check_legacy_fn = check_legacy_fn or legacy_enabled
@@ -316,6 +353,25 @@ class AntigravityProvider(ProviderAdapter):
                 task_label=_extract_task_label(payload, summary_context=sctx, fetch_title_fn=self._fetch_title_fn),
                 summary_context=sctx,
             )
+        if event == "PreToolUse":
+            if _extract_tool_name(payload) in INTERACTIVE_WAIT_TOOLS:
+                return StatusEvent(
+                    provider=self.name,
+                    app=self.app,
+                    state=STATE_WAITING,
+                    event_name=event,
+                    reason="ASK_QUESTION",
+                )
+            return None
+        if event == "PostToolUse":
+            if _extract_tool_name(payload) in INTERACTIVE_WAIT_TOOLS:
+                return StatusEvent(
+                    provider=self.name,
+                    app=self.app,
+                    state=STATE_WORKING,
+                    event_name=event,
+                )
+            return None
         if event != "Stop":
             return None
 
