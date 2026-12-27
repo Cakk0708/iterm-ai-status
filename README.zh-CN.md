@@ -57,13 +57,13 @@
 在仓库根目录执行：
 
 ```bash
-# 构建并安装独立 AGY Provider 插件 + 注册 [98] 托管 tmux Hook
+# 一键默认安装：安装 `tmux-ai-status` 命令到 ~/.local/bin、软链本地 config.yaml（如存在）、
+# 自动检测运行中的 tmux 服务注册 [98] 托管 Hook，并安装本机已检测到的全部 Provider（AGY / Codex / Claude）
+./scripts/install.sh
+
+# 或按需指定单个 Provider：
 ./scripts/install.sh --provider antigravity
-
-# 安装 Codex CLI Provider（写入 ~/.codex/hooks/tmux-ai-status 与 ~/.codex/hooks.json，保留已有 Hook 与 config.toml notify）
 ./scripts/install.sh --provider codex
-
-# 安装 Claude Code，合并到 ~/.claude/settings.json
 ./scripts/install.sh --provider claude
 
 # 同时安装并开启 Window 徽章和 Session 聚合标题

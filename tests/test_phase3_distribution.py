@@ -125,24 +125,63 @@ class Phase3DistributionTests(unittest.TestCase):
                 self.assertIn("@ai_window_status", wf)
 
                 # Run install.sh twice, then uninstall.sh twice (idempotent, exact cleanup)
+                cli_shim = Path(td) / ".local" / "bin" / "tmux-ai-status"
+                env_with_bin = dict(env, PATH=f"{cli_shim.parent}:{env.get('PATH', '')}")
                 for _ in range(2):
-                    subprocess.run(
+                    inst_res = subprocess.run(
                         [str(REPO_ROOT / "scripts" / "install.sh"), "--socket", sock, "--indicators"],
-                        env=env,
+                        env=env_with_bin,
                         capture_output=True,
                         text=True,
                         check=True,
                         timeout=10,
                     )
+                    self.assertIn("Managed tmux hooks: 8", inst_res.stdout)
+                    self.assertIn("Run `tmux-ai-status test` inside tmux", inst_res.stdout)
+                self.assertTrue(cli_shim.is_file())
+                shim_res = subprocess.run(
+                    [str(cli_shim), "doctor", "--socket", sock],
+                    env=env_with_bin,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=10,
+                )
+                self.assertIn(f"CLI: {cli_shim}", shim_res.stdout)
+                self.assertIn("Managed tmux hooks: 8", shim_res.stdout)
                 for _ in range(2):
                     subprocess.run(
                         [str(REPO_ROOT / "scripts" / "uninstall.sh"), "--socket", sock, "--clear-state"],
-                        env=env,
+                        env=env_with_bin,
                         capture_output=True,
                         text=True,
                         check=True,
                         timeout=10,
                     )
+                self.assertFalse(cli_shim.exists())
+
+                # Non-managed CLI binary at ~/.local/bin/tmux-ai-status must never be overwritten or deleted
+                cli_shim.parent.mkdir(parents=True, exist_ok=True)
+                cli_shim.write_text("#!/usr/bin/env bash\necho custom\n", encoding="utf-8")
+                cli_shim.chmod(0o755)
+                subprocess.run(
+                    [str(REPO_ROOT / "scripts" / "install.sh"), "--socket", sock],
+                    env=env_with_bin,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=10,
+                )
+                self.assertIn("echo custom", cli_shim.read_text(encoding="utf-8"))
+                subprocess.run(
+                    [str(REPO_ROOT / "scripts" / "uninstall.sh"), "--socket", sock],
+                    env=env_with_bin,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=10,
+                )
+                self.assertTrue(cli_shim.exists())
 
                 hooks_g_after = subprocess.run(["tmux", "-S", sock, "show-hooks", "-g"], capture_output=True, text=True, check=True).stdout
                 hooks_gw_after = subprocess.run(["tmux", "-S", sock, "show-hooks", "-gw"], capture_output=True, text=True, check=True).stdout
@@ -155,6 +194,36 @@ class Phase3DistributionTests(unittest.TestCase):
                 self.assertNotIn("@ai_window_status", wf_after)
             finally:
                 subprocess.run(["tmux", "-S", sock, "kill-server"], capture_output=True)
+
+    def test_provider_all_skips_missing_clis_and_doctor_fallback_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            clean_env = {
+                "PATH": "/usr/bin:/bin",
+                "HOME": td,
+                "PYTHONPATH": str(REPO_ROOT / "src"),
+            }
+            res = subprocess.run(
+                [sys.executable, "-m", "tmux_ai_status.cli", "install", "--provider", "all", "--no-hooks", "--dry-run"],
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=10,
+            )
+            self.assertIn("agy CLI not found on PATH", res.stdout)
+            self.assertIn("codex CLI not found on PATH", res.stdout)
+            self.assertIn("claude CLI not found on PATH", res.stdout)
+
+            doc = subprocess.run(
+                [sys.executable, "-m", "tmux_ai_status.cli", "doctor"],
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=10,
+            )
+            self.assertIn("CLI: not found on PATH", doc.stdout)
+            self.assertIn("python3 -m tmux_ai_status.cli test", doc.stdout)
 
 
 if __name__ == "__main__":

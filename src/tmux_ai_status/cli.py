@@ -350,7 +350,10 @@ def _cmd_install(args: argparse.Namespace) -> int:
                     raise RuntimeError("provider bundle builder not available in this installation layout")
 
         if provider_key in ("codex", "codex-cli", "all"):
-            _install_command_provider("codex", dry_run=args.dry_run)
+            if provider_key == "all" and not shutil.which("codex"):
+                print("Notice: codex CLI not found on PATH; skipping Codex CLI.")
+            else:
+                _install_command_provider("codex", dry_run=args.dry_run)
         if provider_key in ("claude", "claude-code", "all"):
             if provider_key == "all" and not shutil.which("claude"):
                 print("Notice: claude CLI not found on PATH; skipping Claude Code.")
@@ -874,10 +877,34 @@ def _cmd_tmux_event(args: argparse.Namespace) -> int:
     return 0
 
 
+def _detect_tmux_socket(explicit_socket: Optional[str], tmux_bin: Optional[str]) -> Optional[str]:
+    if explicit_socket:
+        return explicit_socket
+    env_sock = os.environ.get("TMUX_AI_STATUS_SOCKET", "").strip()
+    if env_sock:
+        return env_sock
+    if not tmux_bin:
+        return None
+    try:
+        res = subprocess.run(
+            [tmux_bin, "display-message", "-p", "#{socket_path}"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except Exception:
+        return None
+    sock = res.stdout.strip()
+    return sock if res.returncode == 0 and sock.startswith("/") else None
+
+
 def _cmd_doctor(args: argparse.Namespace) -> int:
     logger = SafeLogger()
     print(f"tmux-ai-status: {__version__}")
     print("Python:", sys.version.split()[0])
+    cli_bin = shutil.which("tmux-ai-status")
+    print("CLI:", cli_bin or "not found on PATH (run ./scripts/install.sh to install ~/.local/bin/tmux-ai-status)")
     tmux_bin = shutil.which("tmux")
     print("tmux:", tmux_bin or "not found")
     inside = bool(os.environ.get("TMUX") and os.environ.get("TMUX_PANE"))
@@ -960,7 +987,37 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                 print(line)
         except TmuxError as exc:
             print("tmux inspection error:", exc)
-    print("Run `tmux-ai-status test` inside tmux to confirm iTerm2 receives status updates.")
+    elif tmux_bin:
+        detected_socket = _detect_tmux_socket(getattr(args, "socket", None), tmux_bin)
+        if detected_socket:
+            try:
+                tmux = TmuxClient(detected_socket)
+                print("Tmux socket:", detected_socket)
+                print("Server instance:", tmux.get_server_instance())
+                print("Route mode:", resolve_route_mode(tmux))
+                print("Managed tmux hooks:", len(list_installed_hooks(tmux)))
+                print("Session titles:", "enabled" if SESSION_OPTION in (tmux.get_global_option("set-titles-string") or "") else "disabled")
+                print("Window indicators:", "enabled" if is_indicators_enabled(tmux) else "disabled")
+                print("tmux bell-action silenced:", "yes (none)" if is_tmux_bell_silenced(tmux) else "no")
+                clients = tmux.list_all_clients()
+                print(f"Attached clients ({len(clients)}):")
+                for cl in clients:
+                    ok, reason = is_supported_direct_client(cl)
+                    print(
+                        f"  - {cl.tty} session={cl.session_id}({cl.session_name}) "
+                        f"termtype={cl.termtype!r} control={cl.control_mode} routeB={'ok' if ok else 'skip'}({reason})"
+                    )
+            except TmuxError as exc:
+                print("tmux inspection error:", exc)
+
+    if cli_bin:
+        print("Run `tmux-ai-status test` inside tmux to confirm iTerm2 receives status updates.")
+    else:
+        src_dir = Path(__file__).resolve().parents[1]
+        print(
+            f"Run `PYTHONPATH={src_dir} python3 -m tmux_ai_status.cli test` inside tmux "
+            "(or add ~/.local/bin to PATH) to confirm iTerm2 receives status updates."
+        )
     return 0
 
 
@@ -972,6 +1029,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_doctor = sub.add_parser("doctor", help="Inspect tmux, routing, hooks, and legacy configuration.")
+    p_doctor.add_argument("--socket", help="Explicit tmux socket path (used when outside tmux).")
     p_doctor.set_defaults(func=_cmd_doctor)
 
     p_status = sub.add_parser("status", help="Show recorded pane AI task states or summaries.")

@@ -53,13 +53,14 @@ See [docs/adr/0001-routing-and-state-architecture.md](docs/adr/0001-routing-and-
 From this repository directory:
 
 ```bash
-# Build & install standalone AGY provider plugin + managed tmux hooks (index [98])
+# One-command default install: installs `tmux-ai-status` CLI into ~/.local/bin,
+# links local config.yaml (if present), registers [98] tmux hooks on the running
+# tmux server, and installs all detected providers (AGY / Codex / Claude)
+./scripts/install.sh
+
+# Or install a specific provider:
 ./scripts/install.sh --provider antigravity
-
-# Install Codex CLI provider (~/.codex/hooks/tmux-ai-status + ~/.codex/hooks.json)
 ./scripts/install.sh --provider codex
-
-# Merge Claude Code hooks into ~/.claude/settings.json
 ./scripts/install.sh --provider claude
 
 # Install together with window badges and session titles

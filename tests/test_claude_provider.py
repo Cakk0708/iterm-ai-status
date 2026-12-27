@@ -66,7 +66,15 @@ class ClaudeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "claude config"
             socket = str(Path(tmp) / "s")
-            env = {"PATH": os.environ["PATH"], "HOME": tmp, "CLAUDE_CONFIG_DIR": str(config)}
+            notifier_cfg = Path(tmp) / "no-notifier.json"
+            notifier_cfg.write_text('{"enabled":false,"mode":"silent"}', encoding="utf-8")
+            env = {
+                "PATH": os.environ["PATH"],
+                "HOME": tmp,
+                "CLAUDE_CONFIG_DIR": str(config),
+                "TMUX_AI_STATUS_NOTIFIER_CONFIG": str(notifier_cfg),
+                "TMUX_AI_STATUS_LOG": str(Path(tmp) / "hooks.log"),
+            }
             def run(*args, payload=None):
                 return subprocess.run(args, input=json.dumps(payload), env=env, cwd=tmp, text=True,
                                       capture_output=True, check=True, timeout=15).stdout
